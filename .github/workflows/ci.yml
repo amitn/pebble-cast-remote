@@ -74,7 +74,9 @@ jobs:
     #
     # x86_64 only, and not because of aapt2 this time: `--emulator` launches the
     # app through pypkjs, whose STPyV8 dependency has no linux-aarch64 wheel. On
-    # ARM64 the script skips itself. `--vnc` keeps QEMU off SDL so no X is needed.
+    # ARM64 the script skips itself. Headless via xvfb rather than --vnc, because
+    # pebble-tool's screenshot command always connects with vnc_enabled=False and
+    # would otherwise address a different emulator than the install did.
     name: Emulator smoke (${{ matrix.platform }})
     runs-on: ubuntu-latest
     strategy:
@@ -89,7 +91,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            libsdl2-2.0-0 libglib2.0-0 libpixman-1-0 libsndio7.0
+            libsdl2-2.0-0 libglib2.0-0 libpixman-1-0 libsndio7.0 xvfb
 
       - name: Cache Pebble SDK
         id: cache-sdk
@@ -118,7 +120,7 @@ jobs:
         run: pebble build
 
       - name: Boot, install, screenshot
-        run: ./scripts/emulator-smoke ${{ matrix.platform }}
+        run: xvfb-run -a ./scripts/emulator-smoke ${{ matrix.platform }}
 
       - uses: actions/upload-artifact@v7
         if: always()

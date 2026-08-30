@@ -13,7 +13,12 @@
 # REQUIRES pypkjs, which is what `--emulator` uses to launch an app. On ARM64 Linux
 # our pebble-tool is installed without it (see docs/pebble-on-arm64.md), so this
 # script only works on x86_64 — which is why CI runs it and your laptop may not.
-# `--vnc` keeps QEMU off SDL so no X server is needed.
+#
+# Headless via xvfb, NOT via `--vnc`. That matters: pebble-tool's screenshot command
+# hardcodes vnc_enabled=False (screenshot.py `_connect_emulator`), so installing with
+# --vnc and screenshotting without it addresses two DIFFERENT emulator instances —
+# the screenshot then shows an empty watch and the test passes on the wrong screen.
+# A virtual X display keeps both commands on one emulator.
 
 set -uo pipefail
 
@@ -43,8 +48,15 @@ trap cleanup EXIT
 
 cd "$REPO_ROOT/watch" || exit 1
 
+# Baseline first: whatever the watch shows before our app exists. Asserting the
+# screen merely "has more than one colour" would pass on the stock watchface, which
+# is exactly how the first version of this test passed without installing anything.
+BEFORE="${OUT%.png}-before.png"
+echo "emulator-smoke[$PLATFORM]: booting and capturing the pre-install screen"
+timeout 300 pebble screenshot --emulator "$PLATFORM" "$BEFORE" >/dev/null 2>&1 || true
+
 echo "emulator-smoke[$PLATFORM]: installing"
-if ! timeout 300 pebble install --emulator "$PLATFORM" --vnc; then
+if ! timeout 300 pebble install --emulator "$PLATFORM"; then
   echo "emulator-smoke[$PLATFORM]: FAIL — install/launch returned non-zero" >&2
   exit 1
 fi
@@ -63,9 +75,10 @@ fi
 
 # A blank screen is the signature of a crash in init() or a layout that never drew.
 # Decoding the PNG by hand keeps this dependency-free.
-python3 - "$OUT" "$PLATFORM" <<'PY'
-import sys, zlib, struct
+python3 - "$OUT" "$PLATFORM" "$BEFORE" <<'PY'
+import sys, zlib, struct, os
 path, platform = sys.argv[1], sys.argv[2]
+before = sys.argv[3] if len(sys.argv) > 3 else None
 data = open(path, 'rb').read()
 width = height = None
 idat = b''
@@ -102,5 +115,18 @@ print(f"emulator-smoke[{platform}]: {width}x{height}, {len(colours)} distinct co
 if len(colours) < 2:
     print(f"emulator-smoke[{platform}]: FAIL - screen is blank, the app did not draw")
     sys.exit(1)
+
+# The screen must have CHANGED. Identical pixels mean the app never came to the
+# foreground and we are looking at the watchface, which is a passing-looking
+# failure rather than a failure.
+if before and os.path.exists(before):
+    if open(before, 'rb').read() == open(path, 'rb').read():
+        print(f"emulator-smoke[{platform}]: FAIL - screen is byte-identical to the "
+              f"pre-install capture, so the app never took the screen")
+        sys.exit(1)
+    print(f"emulator-smoke[{platform}]: screen changed after install")
+else:
+    print(f"emulator-smoke[{platform}]: WARNING - no pre-install capture to compare against")
+
 print(f"emulator-smoke[{platform}]: PASS")
 PY
