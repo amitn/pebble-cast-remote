@@ -39,8 +39,8 @@ android {
         // kind of thing that has to be tested on hardware first. Raise this only together
         // with that test.
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     buildTypes {
