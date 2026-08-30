@@ -2,7 +2,9 @@
   "name": "cast-remote",
   "author": "pebble-cast-remote",
   "version": "0.1.0",
-  "keywords": ["pebble-app"],
+  "keywords": [
+    "pebble-app"
+  ],
   "private": true,
   "dependencies": {},
   "pebble": {
@@ -24,9 +26,11 @@
     },
     "companionApp": {
       "android": {
-        "url": "https://example.invalid/releases",
+        "url": "https://github.com/amitn/pebble-cast-remote/releases/latest",
         "apps": [
-          { "package": "com.example.pebblecast" }
+          {
+            "package": "com.example.pebblecast"
+          }
         ]
       }
     },
