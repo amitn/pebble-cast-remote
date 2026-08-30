@@ -1,0 +1,129 @@
+name: CI
+
+# Everything here runs on x86_64 runners on purpose. Three of the four suites
+# also run natively on ARM64 (see TESTING.md), but the Android APK does not:
+# aapt2 is published by Google for linux-x86_64 only, and the ARM64 aapt2 that
+# Ubuntu builds (2.19, AOSP 14) cannot read the resource table of API 35+.
+# So packaging happens here; `adb install` of the artifact works fine on ARM.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: Watch app (build + C tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The Pebble SDK bundle plus its ARM toolchain is ~240MB, so keep it
+      # across runs. The key is the tool version: bump it to force a refetch.
+      - name: Cache Pebble SDK
+        id: cache-sdk
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/pebble-sdk
+          key: pebble-sdk-${{ runner.os }}-4.33.1
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: false
+
+      # On x86_64 the documented install works, because STPyV8 publishes
+      # manylinux x86_64 wheels. scripts/install-pebble-tool exists only for
+      # ARM64, where it does not. Python is pinned because STPyV8 wheels lag
+      # the newest interpreter.
+      - name: Install pebble-tool
+        run: |
+          uv tool install --python 3.12 pebble-tool
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Pebble SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: pebble sdk install latest
+
+      - name: Build watch app
+        working-directory: watch
+        run: pebble build
+
+      # Compiles watch/src/c/protocol.c against the host compiler - the whole
+      # reason that file has no pebble.h dependency.
+      - name: Run C protocol tests
+        run: ./scripts/test-watch
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: watch-pbw
+          path: watch/build/*.pbw
+          if-no-files-found: error
+
+  protocol:
+    name: Protocol module (113 JVM tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # A standalone Gradle build with no Android dependencies, so this needs
+      # no Android SDK and fails fast if the pure logic breaks.
+      - name: Run protocol tests
+        working-directory: android/protocol
+        run: ./gradlew test --no-daemon
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: protocol-test-results
+          path: android/protocol/build/reports/tests/test
+
+  android:
+    name: Android companion (APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+
+      # PebbleKit 2 requires compileSdk 37. Note the package is
+      # platforms;android-37.0 - plain "android-37" does not exist, Google
+      # moved to dotted minor versions.
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Assemble debug APK
+        working-directory: android
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Lint
+        working-directory: android
+        continue-on-error: true
+        run: ./gradlew :app:lintDebug --no-daemon
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

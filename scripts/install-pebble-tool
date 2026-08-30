@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# install-pebble-tool — install the Pebble CLI on Linux aarch64.
+#
+# The documented `uv tool install pebble-tool` fails on ARM64 Linux: pebble-tool
+# depends on pypkjs, which depends on STPyV8 (V8 bindings), which ships wheels
+# only for linux-x86_64, macOS and Windows. pip falls back to building it from
+# source and the sdist is broken ("No module named 'settings'").
+#
+# pypkjs is only needed to emulate the phone-side JS runtime. Everything else --
+# building, and installing/debugging over the direct QEMU transport -- works
+# without it, so we install pebble-tool with its dependencies minus pypkjs.
+#
+# On x86_64 you don't need this; just run `uv tool install pebble-tool`.
+
+set -euo pipefail
+
+VENV="$HOME/.local/share/pebble-tool-venv"
+BIN="$HOME/.local/bin"
+PY_VERSION="3.13"   # STPyV8 aside, 3.14 is ahead of several deps' wheels
+
+command -v uv >/dev/null || { echo "uv not found: https://docs.astral.sh/uv/getting-started/installation/" >&2; exit 1; }
+
+uv venv --python "$PY_VERSION" "$VENV"
+PY="$VENV/bin/python"
+
+uv pip install --python "$PY" pebble-tool --no-deps
+
+# pebble-tool's Requires-Dist, minus pypkjs.
+uv pip install --python "$PY" \
+  "cobs>=1.2.0" "colorama>=0.3.3" "freetype-py>=2.5.1" "google-auth-oauthlib>=1.2.0" \
+  "google-auth>=2.0.0" "httplib2>=0.19.0" "libpebble2>=0.0.31" "oauth2client>=4.1.3" \
+  "packaging>=25.0" "pillow>=10.0.0" "progressbar2>=2.7.3" "pyasn1-modules>=0.0.6" \
+  "pyasn1>=0.1.8" "pypng>=0.20220715.0" "pyqrcode>=1.1" "pyserial>=3.5" \
+  "requests>=2.32.4" "rsa>=4.9.1" "six>=1.17.0" "sourcemap>=0.2.0" \
+  "websocket-client>=1.8.0" "websockify>=0.13.0" "wheel>=0.45.1"
+
+mkdir -p "$BIN"
+ln -sf "$VENV/bin/pebble" "$BIN/pebble"
+
+echo
+"$BIN/pebble" --version 2>/dev/null | tail -1
+case ":$PATH:" in
+  *":$BIN:"*) ;;
+  *) echo "Add $BIN to your PATH." ;;
+esac
+echo "Next: pebble sdk install latest"

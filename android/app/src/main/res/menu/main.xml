@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The standard Cast chooser (README_ARCH.md §6.4). Keep this even once the watch shows
+  remembered devices: Google's button and dialog are what communicate availability,
+  connection state and session ownership to the user, and §13 requires that the user picks
+  the receiver explicitly.
+-->
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/media_route_menu_item"
+        android:title="@string/cast"
+        app:actionProviderClass="androidx.mediarouter.app.MediaRouteActionProvider"
+        app:showAsAction="always" />
+</menu>

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Per README_ARCH.md §6.2.
+
+  PERMISSIONS — deliberately only these three.
+  The Cast framework discovers receivers through Google Play services / MediaRouter, which
+  does that work in its own process. This app therefore does NOT declare, and must not
+  pre-emptively declare:
+    * ACCESS_FINE_LOCATION / ACCESS_COARSE_LOCATION
+    * NEARBY_WIFI_DEVICES
+    * CHANGE_WIFI_MULTICAST_STATE
+  Adding them "just in case" costs a runtime prompt the user cannot make sense of, and on
+  several Android versions a location prompt is what makes people abandon a Cast app. Add
+  one only when this app itself starts doing its own Wi-Fi/NSD scanning, and explain why at
+  the point of request. Android 17 / API 37 introduces ACCESS_LOCAL_NETWORK for apps
+  targeting 37+ — re-read Android's local-network permission guidance when targetSdk moves
+  past 35, because that one may become genuinely required rather than optional.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <application
+        android:allowBackup="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.DayNight">
+
+        <!-- Cast framework entry point. The class name is a string, so a rename or a
+             package move of CastOptionsProvider breaks this silently at runtime. -->
+        <meta-data
+            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
+            android:value="com.example.pebblecast.CastOptionsProvider" />
+
+        <!--
+          CONFIRMED against the official PebbleKit Android 2 sample
+          (sample/android/app/src/main/AndroidManifest.xml on HEAD), which declares this
+          service with exactly this action and, like this one, with NO android:permission
+          attribute. The library also defines the literal itself:
+
+              PebbleKitIntents.RECEIVE_DATA = "io.rebble.pebblekit2.RECEIVE_DATA_FROM_WATCH"
+              PebbleKitIntents.SEND_DATA    = "io.rebble.pebblekit2.SEND_DATA_TO_WATCH"
+
+          and its own AAR manifest uses SEND_DATA in a <queries> block (this app looking up
+          the host app's service). RECEIVE_DATA is the mirror image — the host app looking up
+          ours — which is what makes us bindable.
+
+          Do not confuse that intent action with the layer below it: once bound, the host app
+          routes by a Bundle extra keyed "ACTION" whose value is the literal
+          "ACTION_RECEIVE_DATA_FROM_WATCH" (PebbleKitBundleKeys), dispatched inside
+          BasePebbleListenerService$Binder. That is an intra-bundle discriminator, not an
+          intent action.
+
+          android:exported="true" is required — the Pebble/Core host app in another process
+          binds this. If a future release adds its own binding permission via manifest
+          merging, KEEP it (README_ARCH.md §6.2 / §13); do not remove it to make binding work,
+          and do not invent a permission name the library does not define. The UUID check in
+          PebbleListenerService is the app-level guard on top of it.
+        -->
+        <service
+            android:name=".PebbleListenerService"
+            android:exported="true"
+            tools:ignore="ExportedService">
+            <intent-filter>
+                <action android:name="io.rebble.pebblekit2.RECEIVE_DATA_FROM_WATCH" />
+            </intent-filter>
+        </service>
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

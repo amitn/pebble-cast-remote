@@ -1,0 +1,15 @@
+# Pebble
+build/
+*.pbw
+.pebble-cache/
+.lock-waf*
+
+# Gradle / Android
+.gradle/
+.kotlin/
+local.properties
+*.iml
+.idea/
+
+# Node
+node_modules/

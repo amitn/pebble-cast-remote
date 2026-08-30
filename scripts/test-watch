@@ -1,0 +1,116 @@
+#!/bin/sh
+#
+# scripts/test-watch — compile and run the host C unit tests for watch/.
+#
+# The tests exercise watch/src/c/protocol.c, which is deliberately free of
+# pebble.h, so any ordinary C11 compiler can build them. Nothing from the
+# Pebble SDK is needed or used here.
+#
+# Usage:  scripts/test-watch
+#         CC=clang scripts/test-watch
+#
+# Exits 0 when every assertion passes, non-zero otherwise (including when no
+# C compiler is installed).
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+WATCH_DIR="$ROOT/watch"
+SRC_DIR="$WATCH_DIR/src/c"
+TEST_DIR="$WATCH_DIR/tests"
+
+# ---------------------------------------------------------------- compiler
+CC_BIN=""
+if [ -n "${CC:-}" ] && command -v "${CC:-}" >/dev/null 2>&1; then
+    CC_BIN="$CC"
+else
+    for candidate in cc gcc clang; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            CC_BIN="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$CC_BIN" ]; then
+    cat >&2 <<'MISSING_CC'
+scripts/test-watch: no C compiler found.
+
+Looked for $CC, then cc, gcc and clang on PATH. The watch protocol tests are
+plain C11 and need a host compiler (the Pebble SDK's arm-none-eabi toolchain
+cannot run the resulting binary).
+
+Install one and re-run this script:
+
+    sudo apt install build-essential      # Debian / Ubuntu / WSL
+    sudo dnf install gcc                  # Fedora / RHEL
+    sudo pacman -S base-devel             # Arch
+    xcode-select --install                # macOS
+
+MISSING_CC
+    exit 1
+fi
+
+# ------------------------------------------------------------ source files
+if [ ! -f "$SRC_DIR/protocol.c" ]; then
+    echo "scripts/test-watch: missing $SRC_DIR/protocol.c" >&2
+    exit 1
+fi
+
+# Build the source list in "$@": protocol.c plus every test translation unit.
+set -- "$SRC_DIR/protocol.c"
+found_tests=0
+for test_source in "$TEST_DIR"/*.c; do
+    [ -f "$test_source" ] || continue
+    set -- "$@" "$test_source"
+    found_tests=1
+done
+
+if [ "$found_tests" -eq 0 ]; then
+    echo "scripts/test-watch: no test sources found in $TEST_DIR" >&2
+    exit 1
+fi
+
+# ------------------------------------------------------------------- build
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/watch-tests.XXXXXX")
+trap 'rm -rf "$BUILD_DIR"' EXIT
+trap 'rm -rf "$BUILD_DIR"; exit 130' INT
+trap 'rm -rf "$BUILD_DIR"; exit 143' TERM
+
+BIN="$BUILD_DIR/test_protocol"
+
+# -Werror is deliberate: the same protocol.c is compiled by the Pebble ARM
+# toolchain, and a warning here is a bug there.
+CFLAGS="-std=c11 -Wall -Wextra -Werror -g"
+
+# Let the UUID test read the real manifest, so a UUID edited in protocol.h but
+# not in watch/package.json (or vice versa) fails loudly.
+MANIFEST_DEFINE="-DWATCH_PACKAGE_JSON=\"$WATCH_DIR/package.json\""
+
+echo "scripts/test-watch: using $CC_BIN"
+"$CC_BIN" --version 2>/dev/null | head -n 1 || true
+echo "scripts/test-watch: compiling $# source file(s)"
+
+# CFLAGS is intentionally unquoted so it word-splits into separate flags.
+# shellcheck disable=SC2086
+"$CC_BIN" $CFLAGS -I"$SRC_DIR" -I"$TEST_DIR" "$MANIFEST_DEFINE" -o "$BIN" "$@"
+
+# --------------------------------------------------------------------- run
+echo "scripts/test-watch: running $BIN"
+echo
+
+# Run without `set -e` aborting first, so the real exit status is reported.
+set +e
+"$BIN"
+status=$?
+set -e
+
+if [ "$status" -eq 0 ]; then
+    echo
+    echo "scripts/test-watch: PASS"
+    exit 0
+fi
+
+echo >&2
+echo "scripts/test-watch: FAIL (test binary exited $status)" >&2
+exit "$status"

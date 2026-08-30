@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# pebble-emu — boot the Pebble QEMU emulator directly, without pypkjs.
+#
+# Why this exists: `pebble install --emulator <platform>` always spawns pypkjs,
+# which needs STPyV8, which publishes no linux-aarch64 wheels. On ARM64 Linux
+# (e.g. WSL2 on an ARM Windows machine) we boot qemu-pebble ourselves and talk
+# to it over the direct QEMU transport instead:
+#
+#   scripts/pebble-emu basalt          # boot (backgrounds itself, opens an SDL window)
+#   pebble install --qemu localhost:12344
+#   pebble screenshot --qemu localhost:12344 shot.png
+#   pebble logs --qemu localhost:12344
+#   scripts/pebble-emu --kill
+#
+# Limitation: no PebbleKit JS / Rocky runtime, no `pebble emu-app-config`.
+# C apps and watchfaces work fully.
+
+set -euo pipefail
+
+PLATFORM="${1:-basalt}"
+PORT="${2:-12344}"
+SERIAL_PORT="$((PORT + 1))"
+
+PEBBLE_HOME="$HOME/.local/share/pebble-sdk"
+SDK_ROOT="$PEBBLE_HOME/SDKs/current"
+
+if [[ "$PLATFORM" == "--kill" ]]; then
+  pkill -f '[q]emu-pebble' && echo "emulator stopped" || echo "no emulator running"
+  exit 0
+fi
+
+[[ -d "$SDK_ROOT" ]] || { echo "No SDK found. Run: pebble sdk install latest" >&2; exit 1; }
+SDK_VERSION="$(basename "$(readlink -f "$SDK_ROOT")")"
+
+QEMU="$SDK_ROOT/toolchain/bin/qemu-pebble"
+MICRO_FLASH="$SDK_ROOT/sdk-core/pebble/$PLATFORM/qemu/qemu_micro_flash.bin"
+SPI_SRC="$SDK_ROOT/sdk-core/pebble/$PLATFORM/qemu/qemu_spi_flash.bin.bz2"
+SPI="$PEBBLE_HOME/$SDK_VERSION/$PLATFORM/qemu_spi_flash.bin"
+
+[[ -f "$MICRO_FLASH" ]] || { echo "Unknown platform '$PLATFORM' (no firmware at $MICRO_FLASH)" >&2; exit 1; }
+
+# The SPI flash image is the emulator's persistent storage — decompress a fresh
+# copy on first use, then keep it across boots.
+if [[ ! -s "$SPI" ]]; then
+  mkdir -p "$(dirname "$SPI")"
+  # Decompress to a temp file first, so an interrupted run can't leave behind a
+  # zero-byte image that later boots would happily reuse.
+  python3 -c 'import bz2,shutil,sys; shutil.copyfileobj(bz2.open(sys.argv[1]), open(sys.argv[2],"wb"))' \
+    "$SPI_SRC" "$SPI.tmp"
+  mv "$SPI.tmp" "$SPI"
+fi
+
+case "$PLATFORM" in
+  aplite)  ARGS=(-machine pebble-bb2   -cpu cortex-m3  -mtdblock "$SPI") ;;
+  basalt)  ARGS=(-machine pebble-snowy-bb -cpu cortex-m4 -drive "if=none,id=spi-flash,file=$SPI,format=raw") ;;
+  chalk)   ARGS=(-machine pebble-s4-bb -cpu cortex-m4  -drive "if=none,id=spi-flash,file=$SPI,format=raw") ;;
+  diorite) ARGS=(-machine pebble-silk-bb -cpu cortex-m4 -mtdblock "$SPI") ;;
+  emery)   ARGS=(-machine pebble-emery -cpu cortex-m33 -drive "if=mtd,format=raw,file=$SPI" -audio driver=sdl,id=audio0) ;;
+  gabbro)  ARGS=(-machine pebble-gabbro -cpu cortex-m33 -drive "if=mtd,format=raw,file=$SPI") ;;
+  flint)   ARGS=(-machine pebble-flint -cpu cortex-m4  -drive "if=mtd,format=raw,file=$SPI" -audio driver=sdl,id=audio0) ;;
+  *) echo "Unsupported platform: $PLATFORM" >&2; exit 1 ;;
+esac
+
+LOG="${TMPDIR:-/tmp}/pebble-emu-$PLATFORM.log"
+
+setsid nohup "$QEMU" \
+  -rtc base=localtime \
+  -serial null \
+  -serial "tcp::$PORT,server=on,wait=off" \
+  -serial "tcp::$SERIAL_PORT,server=on,wait=off" \
+  -kernel "$MICRO_FLASH" \
+  "${ARGS[@]}" \
+  -display sdl,show-cursor=on \
+  > "$LOG" 2>&1 < /dev/null &
+
+QEMU_PID=$!
+
+# QEMU opens the port immediately (wait=off) but the firmware needs another
+# handful of seconds before it answers, so poll the protocol rather than the port.
+for _ in $(seq 1 40); do
+  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    echo "QEMU exited. Log:" >&2
+    grep -v "CPU AS read" "$LOG" | tail -20 >&2
+    exit 1
+  fi
+  if pebble ping --qemu "localhost:$PORT" >/dev/null 2>&1; then
+    echo "$PLATFORM emulator up on localhost:$PORT (log: $LOG)"
+    echo "  pebble install --qemu localhost:$PORT"
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "Emulator did not answer on localhost:$PORT. Log:" >&2
+grep -v "CPU AS read" "$LOG" | tail -20 >&2
+exit 1

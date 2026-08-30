@@ -1,0 +1,99 @@
+# Pebble Cast Remote
+
+A Chromecast remote for the Pebble Time 2. A C watch app sends `AppMessage` commands over
+Bluetooth to a native Android companion, which drives a Google Cast session with the Cast
+Android Sender SDK and publishes confirmed state back to the watch.
+
+```
+UP            volume +5        ┌──────────┐  BT   ┌───────────┐  wifi  ┌────────────┐
+SELECT        play / pause     │  watch   │──────▶│  Android  │───────▶│ Chromecast │
+DOWN          volume -5        │   (C)    │◀──────│ companion │◀───────│            │
+long SELECT   mute             └──────────┘status └───────────┘        └────────────┘
+```
+
+**The phone is the source of truth.** The watch never talks to the Chromecast directly and
+never assumes a button press worked — it renders only what a status message confirmed.
+
+The Cast SDK is not a universal remote for sessions owned by Netflix or YouTube. This
+controls a session the companion itself owns, using the Default Media Receiver. See
+[`README_ARCH.md`](README_ARCH.md) for why, and for the full design.
+
+## Layout
+
+```
+protocol/protocol.md   the wire contract — both sides are written against it
+watch/                 Pebble C app + host C tests
+android/protocol/      pure-JVM logic + JUnit tests (standalone build, no Android SDK)
+android/app/           the Android companion module
+scripts/               build and test tooling
+docs/                  Pebble SDK on ARM64 Linux
+```
+
+Two design choices drive everything else:
+
+- **`protocol/protocol.md` is the contract, not documentation.** It pins the keys, commands
+  and error codes, plus the exact C and Kotlin APIs. Where it and the architecture prose
+  disagree, it wins — it is what both sides compile against.
+- **Pure logic sits behind a seam on both sides.** `watch/src/c/protocol.c` has no
+  `pebble.h` dependency, so it compiles for the host and is unit-tested. `android/protocol/`
+  is a standalone Gradle build with no Android dependencies, so its tests run on a bare JDK.
+  `CommandRouter` puts version checking, deduplication and dispatch behind a `CastCommands`
+  interface, which is why "a retried command must not move the volume twice" is a unit test
+  rather than something you check by hand with a real Chromecast.
+
+## Build and test
+
+```bash
+scripts/test-all               # every suite whose toolchain is present; skips the rest loudly
+```
+
+| Suite | Needs | Status |
+|---|---|---|
+| `watch-build` | Pebble SDK | **PASS** — all 7 platforms |
+| `watch-c-tests` | a C compiler | **PASS** — 27 tests, 267 checks |
+| `protocol-jvm` | JDK 17 | **PASS** — 113 tests |
+| `android-apk` | JDK 17 + Android SDK | **x86_64 only** — see below |
+
+Individually:
+
+```bash
+cd watch && pebble build                  # -> build/watch.pbw, one binary per platform
+scripts/test-watch                        # C protocol tests
+cd android/protocol && ./gradlew test     # 113 JVM tests
+cd android && ./gradlew :app:assembleDebug
+```
+
+`scripts/bootstrap-toolchains` reports what is missing and how to install it. It installs
+nothing unless you pass `--install-jdk`.
+
+## ARM64 note
+
+Three of the four suites run natively on aarch64. The APK does not, and cannot: packaging
+shells out to `aapt2`, which Google publishes for linux-x86_64 only. Ubuntu builds an ARM64
+`aapt2` from AOSP source, but it is 2.19 (AOSP 14) and rejects any platform jar from API 35
+onward, while PebbleKit 2 requires `compileSdk 37` — so there is no overlap.
+
+`.github/workflows/ci.yml` therefore builds the APK on x86_64 runners and uploads it. Local
+development is unaffected: the watch app, both test suites, and `:app:compileDebugKotlin`
+all work on ARM, and Ubuntu's `adb` **is** native aarch64, so a CI-built APK installs onto a
+phone from an ARM machine.
+
+Details, plus the STPyV8 problem that breaks the documented `pebble` CLI install on ARM64,
+are in [`docs/pebble-on-arm64.md`](docs/pebble-on-arm64.md).
+
+## Status
+
+Written and compiler-checked; **nothing has run on real hardware.** The unit suites cover
+protocol encoding, decoding, clamping, UTF-8 truncation, deduplication and command routing.
+They do not cover Bluetooth, Cast discovery, session ownership, or reconnection — see
+[`TESTING.md`](TESTING.md) §4 for the on-device plan and `android/app/README.md` for the
+four remaining third-party API assumptions that need checking against a device.
+
+## Documents
+
+| File | What |
+|---|---|
+| [`README_ARCH.md`](README_ARCH.md) | Architecture, Cast integration, security notes, phased roadmap |
+| [`protocol/protocol.md`](protocol/protocol.md) | The wire contract — keys, commands, error codes, both APIs |
+| [`TESTING.md`](TESTING.md) | What is tested where, what runs, and what only hardware can prove |
+| [`docs/pebble-on-arm64.md`](docs/pebble-on-arm64.md) | Getting a Pebble toolchain working on aarch64 |

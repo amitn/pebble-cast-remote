@@ -1,0 +1,54 @@
+{
+  "name": "cast-remote",
+  "author": "pebble-cast-remote",
+  "version": "0.1.0",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Cast Remote",
+    "uuid": "0ebdd2a5-36fa-46c8-9bb5-f398e486a1be",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "aplite",
+      "basalt",
+      "chalk",
+      "diorite",
+      "emery",
+      "flint",
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "companionApp": {
+      "android": {
+        "url": "https://example.invalid/releases",
+        "apps": [
+          { "package": "com.example.pebblecast" }
+        ]
+      }
+    },
+    "messageKeys": {
+      "PROTOCOL_VERSION": 0,
+      "MESSAGE_TYPE": 1,
+      "REQUEST_ID": 2,
+      "COMMAND": 3,
+      "ARGUMENT": 4,
+      "CAST_CONNECTED": 10,
+      "PLAYBACK_STATE": 11,
+      "VOLUME_PERCENT": 12,
+      "MUTED": 13,
+      "TITLE": 14,
+      "POSITION_SECONDS": 15,
+      "DURATION_SECONDS": 16,
+      "DEVICE_NAME": 17,
+      "ERROR_CODE": 20,
+      "ERROR_TEXT": 21
+    },
+    "resources": {
+      "media": []
+    }
+  }
+}

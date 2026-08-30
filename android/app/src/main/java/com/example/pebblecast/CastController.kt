@@ -1,0 +1,195 @@
+package com.example.pebblecast
+
+import android.content.Context
+import androidx.annotation.MainThread
+import com.example.pebblecast.protocol.CastCommands
+import com.example.pebblecast.protocol.CastSnapshot
+import com.example.pebblecast.protocol.PlaybackState
+import com.example.pebblecast.protocol.PlayerStateMapper
+import com.google.android.gms.cast.MediaInfo
+import com.google.android.gms.cast.MediaLoadRequestData
+import com.google.android.gms.cast.MediaMetadata
+import com.google.android.gms.cast.MediaStatus
+import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastSession
+import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import kotlin.math.roundToInt
+
+/**
+ * The only class in the app that touches the Google Cast SDK's control surface.
+ *
+ * It is the app-module half of the seam described in protocol/protocol.md §11: it
+ * implements [CastCommands] and nothing else. Every decision — version checking,
+ * deduplication, dispatch, error mapping — lives in `CommandRouter` in the pure-JVM
+ * protocol build, where it is testable with a fake. There is deliberately no branching here
+ * worth testing on a device.
+ *
+ * ## Never cache a client across sessions
+ * README_ARCH.md §12 lists "App controls wrong/old session -> cached client retained after
+ * session change" as a named failure mode. Both [session] and [client] below are `get()`
+ * properties that re-resolve from `CastContext` on **every single access**. Do not turn
+ * either of them into a `val`, a constructor parameter, or a field updated from a session
+ * callback.
+ *
+ * ## Threading
+ * The Cast SDK's `SessionManager` / `RemoteMediaClient` want the main thread. Every method
+ * here is annotated [MainThread]; `PebbleListenerService` runs `CommandRouter.handle` — and
+ * therefore these calls — inside `withContext(Dispatchers.Main.immediate)`, which also
+ * serializes commands so two volume changes cannot race (README_ARCH.md §8).
+ *
+ * ## Asynchrony
+ * `play()`, `pause()` and `load()` return a pending Cast result. This controller reports
+ * success once the request is *accepted*, which is NOT confirmation that the receiver
+ * applied it (README_ARCH.md §7). That is tolerable because the watch never paints an
+ * optimistic state (protocol.md §6.3): the truth arrives moments later through
+ * `RemoteMediaClient.Callback` -> [CastSessionObserver] -> a fresh STATUS.
+ */
+class CastController(private val context: Context) : CastCommands {
+
+    // DEPRECATION (real, surfaced by the compiler against 21.2.0): the single-argument
+    // `CastContext.getSharedInstance(Context)` is deprecated in favour of
+    // `getSharedInstance(Context, Executor)`, which returns a Task instead of throwing when
+    // Google Play services is unavailable. Migrating means making Cast initialisation
+    // asynchronous everywhere, so it is left as-is for the MVP and tracked in app/README.md.
+    @Suppress("DEPRECATION")
+    private val castContext: CastContext by lazy { CastContext.getSharedInstance(context) }
+
+    /** The CURRENT session. Re-resolved on every access, on purpose. */
+    private val session: CastSession?
+        get() = castContext.sessionManager.currentCastSession
+
+    /** The CURRENT session's media client. Re-resolved on every access, on purpose. */
+    private val client: RemoteMediaClient?
+        get() = session?.remoteMediaClient
+
+    @MainThread
+    override fun togglePlayPause(): Result<Unit> = runCatching {
+        val media = client ?: error("No controllable Cast media session")
+        // `RemoteMediaClient.getPlayerState()` (checked with javap against
+        // play-services-cast-framework 21.2.0) returns PLAYER_STATE_IDLE when there is no
+        // media status, so it needs no null handling of its own.
+        // The PendingResult these return is deliberately not awaited — see the class KDoc.
+        // The truth arrives via RemoteMediaClient.Callback and goes out as a fresh STATUS,
+        // and the lambda coerces to Unit because the declared return type is Result<Unit>.
+        when (media.playerState) {
+            MediaStatus.PLAYER_STATE_PLAYING,
+            MediaStatus.PLAYER_STATE_BUFFERING -> media.pause()
+
+            MediaStatus.PLAYER_STATE_PAUSED -> media.play()
+
+            else -> error("No playable media")
+        }
+    }
+
+    @MainThread
+    override fun changeVolume(deltaPercent: Int): Result<Unit> = runCatching {
+        val active = session ?: error("No Cast session")
+        // The router already clamped the delta to +/-20 (protocol.md §3); this clamps the
+        // resulting absolute level, which is a separate requirement (README_ARCH.md §9).
+        //
+        // Checked with javap against 21.2.0: `getVolume(): double throws IllegalStateException`
+        // and `setVolume(double) throws IOException`, so Kotlin property syntax is right and
+        // BOTH throws land inside this runCatching, which is where they belong — a Cast
+        // failure becomes ERROR_COMMAND_FAILED on the watch, not a crash in a bound service.
+        val current = active.volume.coerceIn(0.0, 1.0)
+        active.volume = (current + deltaPercent / 100.0).coerceIn(0.0, 1.0)
+    }
+
+    @MainThread
+    override fun toggleMute(): Result<Unit> = runCatching {
+        val active = session ?: error("No Cast session")
+        // `isMute(): boolean throws IllegalStateException` / `setMute(boolean) throws
+        // IOException, IllegalStateException` — again both inside the runCatching.
+        active.isMute = !active.isMute
+    }
+
+    /**
+     * A complete snapshot of the Cast world, in protocol terms.
+     *
+     * Never throws: a snapshot has to be producible in every state, because protocol.md
+     * §6.4 requires a full STATUS even alongside an error. "No session at all" is a
+     * perfectly good snapshot with `connected = false`, and it is what makes the watch show
+     * "Select a Cast device on phone" instead of stale metadata.
+     *
+     * `errorCode`/`errorText` are left at their defaults: this method reports the world, it
+     * does not report command outcomes. The router merges the error in.
+     */
+    @MainThread
+    override fun snapshot(): CastSnapshot {
+        val active = session
+        val media = active?.remoteMediaClient
+        val info = media?.mediaInfo
+
+        // Map through the protocol module rather than importing Cast constants into it:
+        // PlayerStateMapper hardcodes the PLAYER_STATE_* integers (protocol.md §8) so the
+        // pure-JVM build stays free of the Cast SDK.
+        val playback: PlaybackState = if (media == null) {
+            // Session but no media client, or no session: IDLE, not UNKNOWN. UNKNOWN means
+            // "a Cast state this protocol revision does not model" (protocol.md §4).
+            PlaybackState.IDLE
+        } else {
+            PlayerStateMapper.fromCastPlayerState(media.playerState)
+        }
+
+        // `getVolume()` and `isMute()` are both declared `throws IllegalStateException` (javap,
+        // 21.2.0) — a session that exists but is not in a connected state throws rather than
+        // returning a default. Reading them defensively keeps a *partial* truth (device name,
+        // title, playback state) instead of letting one throw collapse the whole snapshot into
+        // CommandRouter's UNREADABLE_SNAPSHOT fallback.
+        val volume = runCatching { active?.volume ?: 0.0 }.getOrDefault(0.0)
+        val muted = runCatching { active?.isMute ?: false }.getOrDefault(false)
+
+        return CastSnapshot(
+            connected = active?.isConnected == true,
+            deviceName = active?.castDevice?.friendlyName.orEmpty(),
+            playbackState = playback,
+            // StatusCodec clamps again; clamping here too keeps a rounding surprise out of
+            // the encoder's input.
+            volumePercent = (volume * 100).roundToInt().coerceIn(0, 100),
+            muted = muted,
+            // MediaMetadata.KEY_TITLE / getString(String) confirmed with javap.
+            // Truncation is StatusCodec's job (protocol.md §8), not this method's — do not
+            // take(60) here, it would split a UTF-8 code point.
+            title = info?.metadata?.getString(MediaMetadata.KEY_TITLE).orEmpty(),
+            positionSeconds = ((media?.approximateStreamPosition ?: 0L) / 1000L)
+                .coerceAtLeast(0L),
+            // 0 = unknown or live (protocol.md §1). A live stream reports a non-positive or
+            // sentinel duration, and dividing it down to 0 is exactly the right answer.
+            durationSeconds = ((info?.streamDuration ?: 0L) / 1000L).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * Loads media into the session this app owns — README_ARCH.md §10.
+     *
+     * Not part of [CastCommands]: the watch cannot ask for this, by design (README_ARCH.md
+     * §14, "Sending arbitrary URLs or unvalidated commands from the watch" is an explicit
+     * non-goal). It is driven only from [MainActivity]'s test-media field.
+     *
+     * The URL must be an HTTPS address the **Chromecast itself** can reach. A URL that only
+     * resolves from the phone, a `localhost` address, or an authenticated endpoint without
+     * receiver-compatible credentials will fail at the receiver, not here. Never log the
+     * URL: it may be signed (README_ARCH.md §13).
+     */
+    @MainThread
+    fun loadMedia(url: String, title: String): Result<Unit> = runCatching {
+        val media = client ?: error("Select a Cast device first")
+
+        val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
+            putString(MediaMetadata.KEY_TITLE, title)
+        }
+        val mediaInfo = MediaInfo.Builder(url)
+            // Hardcoded for the MVP's single test clip. Anything beyond that must derive the
+            // content type from trusted media metadata, not from the URL's file extension.
+            .setContentType("video/mp4")
+            .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            .setMetadata(metadata)
+            .build()
+
+        // `load(MediaLoadRequestData)` confirmed with javap against 21.2.0 (the older
+        // `load(MediaInfo, boolean)` overloads still exist but are the deprecated shape).
+        // Acceptance, not confirmation: the receiver may still reject the URL, the MIME type
+        // or the DRM, and that surfaces through the media callbacks.
+        media.load(MediaLoadRequestData.Builder().setMediaInfo(mediaInfo).build())
+    }
+}

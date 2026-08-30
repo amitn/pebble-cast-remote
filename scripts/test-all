@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# test-all — run every test suite whose toolchain is present on this machine.
+#
+# A missing toolchain is a SKIP, not a failure: this repo is developed on an
+# ARM64 WSL2 box where only the Pebble SDK is installed, so most suites cannot
+# run here. The exit status is non-zero only when a suite that actually ran
+# failed. A skip always prints the exact command that would make it runnable.
+#
+#   scripts/test-all            # quiet: per-suite output only on failure
+#   scripts/test-all --verbose  # stream every suite's output as it runs
+#
+# Suites:
+#   watch-build      pebble build in watch/
+#   watch-c-tests    scripts/test-watch (host C unit tests, needs a C compiler)
+#   protocol-jvm     gradle test in android/protocol/ (pure JVM, no Android SDK)
+#   android-apk      gradle assembleDebug in android/ (needs the Android SDK)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+BOOTSTRAP="$REPO_ROOT/scripts/bootstrap-toolchains"
+
+VERBOSE=0
+for arg in "$@"; do
+  case "$arg" in
+    -v|--verbose) VERBOSE=1 ;;
+    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/repebble-test-all.XXXXXX")"
+trap 'rm -rf -- "$LOG_DIR"' EXIT
+
+if [[ -t 1 ]]; then
+  C_PASS=$'\033[32m'; C_FAIL=$'\033[31m'; C_SKIP=$'\033[33m'
+  C_BOLD=$'\033[1m'; C_OFF=$'\033[0m'
+else
+  C_PASS=""; C_FAIL=""; C_SKIP=""; C_BOLD=""; C_OFF=""
+fi
+
+NAMES=()
+STATUSES=()
+REASONS=()
+FAILURES=0
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+record() {
+  NAMES+=("$1")
+  STATUSES+=("$2")
+  REASONS+=("$3")
+}
+
+skip() {
+  local name="$1" reason="$2"
+  printf '%s==> %-14s SKIPPED%s  %s\n' "$C_SKIP" "$name" "$C_OFF" "$reason"
+  record "$name" SKIPPED "$reason"
+}
+
+# run_suite <name> <workdir> <command...>
+run_suite() {
+  local name="$1" workdir="$2"
+  shift 2
+  local log="$LOG_DIR/$name.log"
+  local status=0
+
+  printf '%s==> %-14s RUNNING%s  (%s) in %s\n' "$C_BOLD" "$name" "$C_OFF" "$*" "$workdir"
+
+  if [[ "$VERBOSE" -eq 1 ]]; then
+    set +e
+    ( cd -- "$workdir" && "$@" ) 2>&1 | tee -- "$log"
+    status="${PIPESTATUS[0]}"
+    set -e
+  else
+    set +e
+    ( cd -- "$workdir" && "$@" ) >"$log" 2>&1
+    status=$?
+    set -e
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
+    printf '%s    %-14s PASS%s\n' "$C_PASS" "$name" "$C_OFF"
+    record "$name" PASS "$*"
+  else
+    printf '%s    %-14s FAIL%s (exit %s)\n' "$C_FAIL" "$name" "$C_OFF" "$status"
+    if [[ "$VERBOSE" -eq 0 ]]; then
+      echo "--- last 60 lines of output ---"
+      tail -n 60 -- "$log" || true
+      echo "--- end of output ---"
+    fi
+    record "$name" FAIL "exit $status from: $*"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+# Echoes a usable gradle invocation for <dir>, or nothing if there is none.
+gradle_for() {
+  local dir="$1"
+  if [[ -x "$dir/gradlew" ]]; then
+    echo "$dir/gradlew"
+  elif have gradle; then
+    echo "gradle"
+  fi
+}
+
+have_jdk() { have javac; }
+
+android_sdk_dir() {
+  if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}" ]]; then
+    echo "$ANDROID_HOME"
+  elif [[ -n "${ANDROID_SDK_ROOT:-}" && -d "${ANDROID_SDK_ROOT}" ]]; then
+    echo "$ANDROID_SDK_ROOT"
+  elif [[ -f "$REPO_ROOT/android/local.properties" ]]; then
+    local dir
+    dir="$(sed -n 's/^[[:space:]]*sdk\.dir[[:space:]]*=[[:space:]]*//p' \
+      "$REPO_ROOT/android/local.properties" | tail -n 1)"
+    [[ -n "$dir" && -d "$dir" ]] && echo "$dir"
+  fi
+}
+
+echo "repebble-app test-all"
+echo "repo:     $REPO_ROOT"
+echo "machine:  $(uname -s) $(uname -m)"
+echo
+
+# --- (a) watch app build ----------------------------------------------------
+if [[ ! -d "$REPO_ROOT/watch" ]]; then
+  skip watch-build "watch/ does not exist yet"
+elif ! have pebble; then
+  skip watch-build "no 'pebble' CLI on PATH — install: scripts/install-pebble-tool"
+elif [[ ! -f "$REPO_ROOT/watch/package.json" && ! -f "$REPO_ROOT/watch/appinfo.json" ]]; then
+  skip watch-build "watch/ has no package.json or appinfo.json — not a Pebble project yet"
+else
+  run_suite watch-build "$REPO_ROOT/watch" pebble build
+fi
+
+# --- (b) host C unit tests --------------------------------------------------
+CC_FOUND=""
+for candidate in cc gcc clang; do
+  if have "$candidate"; then CC_FOUND="$candidate"; break; fi
+done
+
+# The C runner is owned by whoever owns watch/; accept the agreed path first and
+# a couple of conventional fallbacks, so a rename there does not silently drop the
+# suite from this runner.
+C_RUNNER=""
+for candidate in \
+  "$REPO_ROOT/scripts/test-watch" \
+  "$REPO_ROOT/watch/tests/run-tests" \
+  "$REPO_ROOT/watch/tests/run-tests.sh"
+do
+  if [[ -x "$candidate" ]]; then C_RUNNER="$candidate"; break; fi
+done
+
+if [[ -z "$C_RUNNER" ]]; then
+  skip watch-c-tests "no C test runner yet (expected scripts/test-watch)"
+elif [[ -z "$CC_FOUND" ]]; then
+  skip watch-c-tests "no C compiler (cc/gcc/clang) — install: sudo apt install build-essential"
+else
+  run_suite watch-c-tests "$REPO_ROOT" "$C_RUNNER"
+fi
+
+# --- (c) pure-JVM protocol tests -------------------------------------------
+PROTOCOL_DIR="$REPO_ROOT/android/protocol"
+if [[ ! -d "$PROTOCOL_DIR" ]]; then
+  skip protocol-jvm "android/protocol/ does not exist yet"
+elif ! have_jdk; then
+  skip protocol-jvm "no JDK (javac) — install: $BOOTSTRAP --install-jdk"
+else
+  GRADLE_CMD="$(gradle_for "$PROTOCOL_DIR")"
+  [[ -n "$GRADLE_CMD" ]] || GRADLE_CMD="$(gradle_for "$REPO_ROOT/android")"
+  if [[ -z "$GRADLE_CMD" ]]; then
+    skip protocol-jvm "no gradle and no gradlew wrapper — install: $BOOTSTRAP (see Gradle section)"
+  else
+    run_suite protocol-jvm "$PROTOCOL_DIR" "$GRADLE_CMD" test
+  fi
+fi
+
+# --- (d) Android app assemble ----------------------------------------------
+ANDROID_DIR="$REPO_ROOT/android"
+if [[ ! -d "$ANDROID_DIR/app" ]]; then
+  skip android-apk "android/app/ does not exist yet"
+elif ! have_jdk; then
+  skip android-apk "no JDK (javac) — install: $BOOTSTRAP --install-jdk"
+else
+  SDK_DIR="$(android_sdk_dir)"
+  GRADLE_CMD="$(gradle_for "$ANDROID_DIR")"
+  if [[ -z "$SDK_DIR" ]]; then
+    skip android-apk "no Android SDK (ANDROID_HOME / android/local.properties) — install: $BOOTSTRAP (see Android SDK section)"
+  elif [[ -z "$GRADLE_CMD" ]]; then
+    skip android-apk "no gradle and no gradlew wrapper — install: $BOOTSTRAP (see Gradle section)"
+  else
+    run_suite android-apk "$ANDROID_DIR" "$GRADLE_CMD" :app:assembleDebug
+  fi
+fi
+
+# --- summary ----------------------------------------------------------------
+echo
+echo "SUMMARY"
+printf '%-16s  %-8s  %s\n' "SUITE" "STATUS" "REASON / COMMAND"
+printf '%-16s  %-8s  %s\n' "----------------" "--------" "----------------------------------------"
+for i in "${!NAMES[@]}"; do
+  colour=""
+  case "${STATUSES[$i]}" in
+    PASS) colour="$C_PASS" ;;
+    FAIL) colour="$C_FAIL" ;;
+    SKIPPED) colour="$C_SKIP" ;;
+  esac
+  printf '%-16s  %s%-8s%s  %s\n' \
+    "${NAMES[$i]}" "$colour" "${STATUSES[$i]}" "$C_OFF" "${REASONS[$i]}"
+done
+echo
+
+RAN=0
+for s in "${STATUSES[@]}"; do
+  [[ "$s" == "SKIPPED" ]] || RAN=$((RAN + 1))
+done
+
+if [[ "$FAILURES" -gt 0 ]]; then
+  echo "${C_FAIL}$FAILURES suite(s) failed.${C_OFF}"
+  exit 1
+fi
+
+if [[ "$RAN" -eq 0 ]]; then
+  echo "${C_SKIP}No suite could run on this machine — everything was skipped.${C_OFF}"
+  echo "Run $BOOTSTRAP to see how to make them runnable."
+else
+  echo "${C_PASS}$RAN suite(s) passed, $(( ${#NAMES[@]} - RAN )) skipped.${C_OFF}"
+  echo "A skip is not a pass. See TESTING.md for what is actually verified."
+fi
+exit 0

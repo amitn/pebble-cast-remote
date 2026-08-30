@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# bootstrap-toolchains — report which build/test toolchains are missing and print
+# the exact commands to install them on ARM64 Ubuntu / WSL2.
+#
+# INSTALLS NOTHING BY DEFAULT. It only looks and prints.
+#
+#   scripts/bootstrap-toolchains              # report + copy-paste install commands
+#   scripts/bootstrap-toolchains --install-jdk  # actually install Temurin JDK into ~/.local
+#
+# --install-jdk is the one opt-in action, because a Temurin linux-aarch64 tarball
+# unpacks into $HOME and needs no root. Everything else needs either sudo (apt) or
+# a licence click (Android SDK), so it stays a printed command you run yourself.
+#
+# Safe to run repeatedly: --install-jdk detects an existing install and does nothing.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+JDK_MAJOR="${JDK_MAJOR:-21}"
+JDK_PREFIX="$HOME/.local/lib/temurin-$JDK_MAJOR"
+LOCAL_BIN="$HOME/.local/bin"
+JDK_URL="https://api.adoptium.net/v3/binary/latest/${JDK_MAJOR}/ga/linux/aarch64/jdk/hotspot/normal/eclipse"
+
+GRADLE_VERSION="${GRADLE_VERSION:-9.5.0}"   # what android/gradlew pins; AGP 9.3.2 floor
+GRADLE_PREFIX="$HOME/.local/lib/gradle-$GRADLE_VERSION"
+ANDROID_HOME_DEFAULT="${ANDROID_HOME:-$HOME/Android/Sdk}"
+CMDLINE_TOOLS_ZIP="commandlinetools-linux-11076708_latest.zip"
+ANDROID_PLATFORM="android-37.0"   # PebbleKit 2 floors compileSdk at 37.
+                                  # NB: "android-37" does not exist - dotted minors now.
+ANDROID_BUILD_TOOLS="37.0.0"
+
+DO_INSTALL_JDK=0
+for arg in "$@"; do
+  case "$arg" in
+    --install-jdk) DO_INSTALL_JDK=1 ;;
+    -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -t 1 ]]; then
+  C_OK=$'\033[32m'; C_MISS=$'\033[33m'; C_BOLD=$'\033[1m'; C_OFF=$'\033[0m'
+else
+  C_OK=""; C_MISS=""; C_BOLD=""; C_OFF=""
+fi
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+section() {
+  printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_OFF"
+  printf '%*s\n' "${#1}" '' | tr ' ' '-'
+}
+ok()      { printf '  %s[present]%s %s\n' "$C_OK" "$C_OFF" "$1"; }
+missing() { printf '  %s[missing]%s %s\n' "$C_MISS" "$C_OFF" "$1"; }
+
+find_cc() {
+  local candidate
+  for candidate in cc gcc clang; do
+    if have "$candidate"; then echo "$candidate"; return 0; fi
+  done
+  return 1
+}
+
+find_jdk() {
+  if have javac; then
+    command -v javac
+  elif [[ -x "$JDK_PREFIX/bin/javac" ]]; then
+    echo "$JDK_PREFIX/bin/javac"
+  else
+    return 1
+  fi
+}
+
+# "javac 21.0.4" / "javac 11.0.32" -> 21 / 11
+jdk_major() {
+  local out
+  out="$("$1" -version 2>&1 | head -1)"
+  out="${out#javac }"
+  out="${out%%.*}"
+  [[ "$out" =~ ^[0-9]+$ ]] && echo "$out"
+}
+
+find_android_sdk() {
+  local dir
+  for dir in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk"; do
+    [[ -n "$dir" && -d "$dir/platforms" ]] && { echo "$dir"; return 0; }
+  done
+  if [[ -f "$REPO_ROOT/android/local.properties" ]]; then
+    dir="$(sed -n 's/^[[:space:]]*sdk\.dir[[:space:]]*=[[:space:]]*//p' \
+      "$REPO_ROOT/android/local.properties" | tail -n 1)"
+    [[ -n "$dir" && -d "$dir" ]] && { echo "$dir"; return 0; }
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# --install-jdk: the one thing this script will actually do.
+# ---------------------------------------------------------------------------
+install_jdk() {
+  if [[ "$(uname -m)" != "aarch64" ]]; then
+    echo "This installer fetches the linux-aarch64 Temurin build, but this machine is" >&2
+    echo "$(uname -m). Pick the matching architecture at https://adoptium.net/ instead." >&2
+    exit 1
+  fi
+
+  if [[ -x "$JDK_PREFIX/bin/javac" ]]; then
+    echo "JDK $JDK_MAJOR already installed at $JDK_PREFIX — nothing to do."
+    "$JDK_PREFIX/bin/java" -version 2>&1 | sed 's/^/  /'
+    link_jdk
+    print_jdk_env
+    return 0
+  fi
+
+  echo "About to download and install a JDK. Nothing else on this machine is touched."
+  echo
+  echo "  source:  $JDK_URL"
+  echo "           (Eclipse Temurin ${JDK_MAJOR} GA, HotSpot, linux-aarch64 tarball, ~190 MB)"
+  echo "  unpacks: $JDK_PREFIX          (no sudo, no system files)"
+  echo "  links:   $LOCAL_BIN/{java,javac,jar,javadoc,keytool,jshell}"
+  echo
+  printf 'Proceed? [y/N] '
+  local answer=""
+  if [[ -t 0 ]]; then
+    read -r answer
+  else
+    echo "(stdin is not a terminal — refusing to install unattended)"
+    exit 1
+  fi
+  case "$answer" in
+    y|Y|yes|YES) ;;
+    *) echo "Aborted."; exit 1 ;;
+  esac
+
+  have curl || { echo "curl not found: sudo apt install curl" >&2; exit 1; }
+  have tar  || { echo "tar not found: sudo apt install tar" >&2; exit 1; }
+
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/temurin.XXXXXX")"
+  # shellcheck disable=SC2064  # $tmp must expand now, not at trap time
+  trap "rm -rf -- '$tmp'" EXIT
+
+  echo "Downloading..."
+  curl -fLsS -o "$tmp/jdk.tar.gz" "$JDK_URL"
+
+  echo "Unpacking..."
+  mkdir -p "$tmp/x"
+  tar -xzf "$tmp/jdk.tar.gz" -C "$tmp/x"
+
+  local unpacked
+  unpacked="$(find "$tmp/x" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+  [[ -n "$unpacked" && -x "$unpacked/bin/javac" ]] || {
+    echo "Unexpected tarball layout — no bin/javac found." >&2; exit 1; }
+
+  mkdir -p "$(dirname "$JDK_PREFIX")"
+  rm -rf -- "$JDK_PREFIX.new"
+  mv -- "$unpacked" "$JDK_PREFIX.new"
+  mv -- "$JDK_PREFIX.new" "$JDK_PREFIX"
+
+  echo "Installed:"
+  "$JDK_PREFIX/bin/java" -version 2>&1 | sed 's/^/  /'
+  link_jdk
+  print_jdk_env
+}
+
+# Symlink the JDK binaries into ~/.local/bin, but never clobber a binary that
+# something else owns — so this is safe to re-run.
+link_jdk() {
+  mkdir -p "$LOCAL_BIN"
+  local tool target
+  for tool in java javac jar javadoc keytool jshell; do
+    [[ -x "$JDK_PREFIX/bin/$tool" ]] || continue
+    target="$LOCAL_BIN/$tool"
+    if [[ -e "$target" && ! -L "$target" ]]; then
+      echo "  skipping $target — a real file is already there"
+      continue
+    fi
+    if [[ -L "$target" ]]; then
+      case "$(readlink -f "$target")" in
+        "$JDK_PREFIX"/*) ;;
+        *) echo "  skipping $target — symlink points outside $JDK_PREFIX"; continue ;;
+      esac
+    fi
+    ln -sfn "$JDK_PREFIX/bin/$tool" "$target"
+  done
+}
+
+print_jdk_env() {
+  echo
+  echo "Add to ~/.bashrc (Gradle wants JAVA_HOME, not just java on PATH):"
+  echo
+  echo "  export JAVA_HOME=\"$JDK_PREFIX\""
+  echo "  export PATH=\"\$JAVA_HOME/bin:\$HOME/.local/bin:\$PATH\""
+  echo
+  echo "Then: exec bash -l && javac -version"
+}
+
+if [[ "$DO_INSTALL_JDK" -eq 1 ]]; then
+  install_jdk
+  echo
+  echo "Re-run scripts/bootstrap-toolchains to see what is still missing."
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Report mode.
+# ---------------------------------------------------------------------------
+echo "repebble-app toolchain report"
+echo "repo:     $REPO_ROOT"
+echo "machine:  $(uname -s) $(uname -m)"
+echo
+echo "Nothing below is installed by this script (except with --install-jdk)."
+
+MISSING=0
+
+section "1. Pebble SDK — builds the watch app (watch-build)"
+if have pebble; then
+  ok "pebble  $(pebble --version 2>/dev/null | tail -1)"
+else
+  MISSING=$((MISSING + 1))
+  missing "pebble CLI"
+  cat <<EOF
+
+  On ARM64 Linux the documented 'uv tool install pebble-tool' fails (STPyV8 has no
+  linux-aarch64 wheel). Use this repo's installer, which drops pypkjs:
+
+    $REPO_ROOT/scripts/install-pebble-tool
+    pebble sdk install latest
+
+  See docs/pebble-on-arm64.md for the full story.
+EOF
+fi
+
+section "2. C compiler — host unit tests for watch/src/c/protocol.c (watch-c-tests)"
+if CC="$(find_cc)"; then
+  ok "$CC  ($("$CC" --version 2>/dev/null | head -1))"
+else
+  MISSING=$((MISSING + 1))
+  missing "no cc / gcc / clang"
+  cat <<'EOF'
+
+  These tests compile protocol.c for the host, not for the watch — the Pebble SDK's
+  ARM cross-compiler cannot run them. Needs sudo:
+
+    sudo apt update
+    sudo apt install build-essential
+
+  (build-essential brings gcc, make and libc headers; ~200 MB installed.)
+EOF
+fi
+
+section "3. JDK — pure-JVM protocol tests (protocol-jvm) and everything Gradle"
+if JDK="$(find_jdk)"; then
+  JDK_FOUND_MAJOR="$(jdk_major "$JDK" || true)"
+  ok "javac ${JDK_FOUND_MAJOR:-?} at $JDK"
+  if [[ -n "${JAVA_HOME:-}" ]]; then
+    ok "JAVA_HOME=$JAVA_HOME"
+  else
+    missing "JAVA_HOME is unset — Gradle will complain"
+  fi
+  if [[ -n "$JDK_FOUND_MAJOR" && "$JDK_FOUND_MAJOR" -lt 17 ]]; then
+    MISSING=$((MISSING + 1))
+    missing "JDK $JDK_FOUND_MAJOR is too old for the Android Gradle Plugin (AGP 9.x needs 17+)"
+    cat <<EOF
+
+  Good enough for the pure-JVM android/protocol/ tests — Gradle 8 runs happily on
+  JDK $JDK_FOUND_MAJOR — but the Android app module will refuse to configure. Install a newer
+  JDK alongside it; the Temurin tarball needs no root and does not disturb the
+  system OpenJDK:
+
+    $SCRIPT_DIR/bootstrap-toolchains --install-jdk
+EOF
+  fi
+else
+  MISSING=$((MISSING + 1))
+  missing "no JDK"
+  cat <<EOF
+
+  Temurin publishes linux-aarch64 tarballs that unpack into \$HOME, so this one needs
+  NO ROOT. Either let this script do it:
+
+    $SCRIPT_DIR/bootstrap-toolchains --install-jdk
+
+  or do it by hand — the Adoptium API redirects to the current GA tarball:
+
+    URL form: https://api.adoptium.net/v3/binary/latest/{major}/ga/{os}/{arch}/jdk/hotspot/normal/eclipse
+    mkdir -p ~/.local/lib
+    curl -fL -o /tmp/jdk.tar.gz \\
+      "$JDK_URL"
+    tar -xzf /tmp/jdk.tar.gz -C ~/.local/lib
+    mv ~/.local/lib/jdk-${JDK_MAJOR}* $JDK_PREFIX
+    export JAVA_HOME="$JDK_PREFIX"
+    export PATH="\$JAVA_HOME/bin:\$PATH"
+
+  The apt route (needs sudo) works too: sudo apt install openjdk-${JDK_MAJOR}-jdk-headless
+EOF
+fi
+
+section "4. Gradle — runs both JVM suites"
+if have gradle; then
+  ok "gradle  $(gradle --version 2>/dev/null | sed -n 's/^Gradle //p' | head -1)"
+elif [[ -x "$REPO_ROOT/android/gradlew" || -x "$REPO_ROOT/android/protocol/gradlew" ]]; then
+  ok "gradle wrapper (./gradlew) in the repo — no system Gradle needed, but it still needs a JDK"
+else
+  MISSING=$((MISSING + 1))
+  missing "no gradle and no ./gradlew wrapper"
+  cat <<EOF
+
+  A committed Gradle wrapper is the normal answer and needs no install — if android/
+  has one, use it. Otherwise install Gradle once, no root required (Gradle is pure
+  JVM, so the same distribution works on aarch64):
+
+    mkdir -p ~/.local/lib
+    curl -fL -o /tmp/gradle.zip \\
+      https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip
+    python3 -m zipfile -e /tmp/gradle.zip ~/.local/lib/    # avoids needing unzip
+    chmod +x $GRADLE_PREFIX/bin/gradle
+    ln -sfn $GRADLE_PREFIX/bin/gradle ~/.local/bin/gradle
+    gradle --version
+
+  With sudo instead: sudo apt install gradle (often an older version).
+EOF
+fi
+
+section "5. Android SDK — assembles the companion APK (android-apk)"
+if SDK="$(find_android_sdk)"; then
+  ok "Android SDK at $SDK"
+  [[ -f "$REPO_ROOT/android/local.properties" ]] \
+    && ok "android/local.properties present" \
+    || missing "android/local.properties missing — add: sdk.dir=$SDK"
+else
+  MISSING=$((MISSING + 1))
+  missing "no Android SDK"
+  cat <<EOF
+
+  Needs the JDK from step 3 first. No root required; everything lives under \$HOME.
+
+    export ANDROID_HOME="$ANDROID_HOME_DEFAULT"
+    mkdir -p "\$ANDROID_HOME/cmdline-tools"
+    curl -fL -o /tmp/cmdline-tools.zip \\
+      https://dl.google.com/android/repository/$CMDLINE_TOOLS_ZIP
+    python3 -m zipfile -e /tmp/cmdline-tools.zip "\$ANDROID_HOME/cmdline-tools/"
+    mv "\$ANDROID_HOME/cmdline-tools/cmdline-tools" "\$ANDROID_HOME/cmdline-tools/latest"
+    chmod +x "\$ANDROID_HOME/cmdline-tools/latest/bin/"*
+    export PATH="\$ANDROID_HOME/cmdline-tools/latest/bin:\$ANDROID_HOME/platform-tools:\$PATH"
+
+    sdkmanager --licenses            # interactive: type 'y' for each licence
+    sdkmanager "platform-tools" "platforms;$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS"
+
+  Then point the build at it and persist the env:
+
+    echo "sdk.dir=\$ANDROID_HOME" > $REPO_ROOT/android/local.properties
+    # in ~/.bashrc:
+    #   export ANDROID_HOME="$ANDROID_HOME_DEFAULT"
+    #   export PATH="\$ANDROID_HOME/cmdline-tools/latest/bin:\$ANDROID_HOME/platform-tools:\$PATH"
+
+  ARM64: the SDK is worth installing, but it will NOT produce an APK. Measured on
+  this project, not guessed:
+
+    - sdkmanager and d8 are Java and run fine.
+    - aapt2 is x86_64-only, in every build-tools version AND in the copy AGP
+      downloads from Maven, which is the one it actually uses. Every daemon dies
+      at startup trying to exec an x86-64 ELF.
+    - Ubuntu does build an ARM64 aapt2 ("sudo apt install aapt") and it runs, but
+      it is 2.19 / AOSP 14 and rejects every platform jar from API 35 onward
+      ("RES_TABLE_TYPE_TYPE entry offsets overlap actual entry data"). PebbleKit 2
+      needs compileSdk 37, so nothing it can read is new enough.
+    - adb from Ubuntu's package IS native aarch64.
+
+  So: build the APK on x86_64 (.github/workflows/ci.yml does), install it from here
+  with adb. Installing the SDK locally is still useful - :app:compileDebugKotlin
+  works on ARM and catches real errors.
+
+EOF
+fi
+
+section "Summary"
+if [[ "$MISSING" -eq 0 ]]; then
+  echo "  Everything is present. Run: $REPO_ROOT/scripts/test-all"
+else
+  echo "  $MISSING toolchain(s) missing — the suites that need them will SKIP."
+  echo "  Run $REPO_ROOT/scripts/test-all to see exactly which."
+  echo "  See $REPO_ROOT/TESTING.md for what each suite covers."
+fi
+echo
+exit 0
