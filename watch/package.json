@@ -1,7 +1,7 @@
 {
   "name": "cast-remote",
   "author": "pebble-cast-remote",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "keywords": [
     "pebble-app"
   ],
@@ -60,6 +60,7 @@
     },
     "resources": {
       "media": []
-    }
+    },
+    "versionLabel": "0.2.0"
   }
 }
