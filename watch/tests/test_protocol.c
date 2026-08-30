@@ -10,6 +10,11 @@
  *   - UTF-8 truncation never splits a code point
  *   - status line precedence (error > disconnected > state)
  *   - request ID wraps to 1, never 0
+ *   - seek delta clamped to +/-300
+ *   - position extrapolates only while playing
+ *   - extrapolated position saturates at duration (and does not, when the
+ *     duration is 0 — live or unknown)
+ *   - time formatting, incl. the hours case and unknown
  *   - UUID matches protocol.md (and watch/package.json, when the path is
  *     supplied via -DWATCH_PACKAGE_JSON)
  *
@@ -170,6 +175,9 @@ static void test_command_values(void) {
   TEST_EQ(CMD_SEEK_DELTA, 5);
   TEST_EQ(PROTOCOL_VOLUME_STEP, 5);
   TEST_EQ(PROTOCOL_VOLUME_DELTA_LIMIT, 20);
+  /* §3: "Sender emits +/-30; receiver clamps to [-300, +300]". */
+  TEST_EQ(PROTOCOL_SEEK_STEP, 30);
+  TEST_EQ(PROTOCOL_SEEK_DELTA_LIMIT, 300);
 }
 
 static void test_playback_state_values(void) {
@@ -458,6 +466,254 @@ static void test_clamp_volume_delta(void) {
   TEST_EQ(protocol_clamp_volume_delta(INT32_MIN), -20);
 }
 
+/* §10: "Seek delta clamped to +/-300". */
+static void test_clamp_seek_delta(void) {
+  TEST_EQ(protocol_clamp_seek_delta(0), 0);
+
+  /* What the watch actually emits (§3) passes through untouched. */
+  TEST_EQ(protocol_clamp_seek_delta(PROTOCOL_SEEK_STEP), 30);
+  TEST_EQ(protocol_clamp_seek_delta(-PROTOCOL_SEEK_STEP), -30);
+  TEST_EQ(protocol_clamp_seek_delta(1), 1);
+  TEST_EQ(protocol_clamp_seek_delta(-1), -1);
+  TEST_EQ(protocol_clamp_seek_delta(299), 299);
+  TEST_EQ(protocol_clamp_seek_delta(-299), -299);
+
+  /* The limits themselves are inside the range, not outside it. */
+  TEST_EQ(protocol_clamp_seek_delta(300), 300);
+  TEST_EQ(protocol_clamp_seek_delta(-300), -300);
+
+  /* One past, and far past. */
+  TEST_EQ(protocol_clamp_seek_delta(301), 300);
+  TEST_EQ(protocol_clamp_seek_delta(-301), -300);
+  TEST_EQ(protocol_clamp_seek_delta(100000), 300);
+  TEST_EQ(protocol_clamp_seek_delta(-100000), -300);
+  TEST_EQ(protocol_clamp_seek_delta(INT32_MAX), 300);
+  TEST_EQ(protocol_clamp_seek_delta(INT32_MIN), -300);
+
+  /* Seek and volume have different limits; a copy-paste of one into the other
+     would make these agree. */
+  TEST_TRUE(protocol_clamp_seek_delta(30) != protocol_clamp_volume_delta(30));
+}
+
+/* --------------------------------------------------------- extrapolation */
+
+/* §10: "Position extrapolates only while playing". */
+static void test_extrapolate_only_while_playing(void) {
+  CastState state;
+  cast_state_init(&state);
+  state.connected = true;
+  state.position_seconds = 100;
+  state.duration_seconds = 600;
+
+  state.playback_state = (uint8_t)PLAYBACK_PLAYING;
+  TEST_EQ(protocol_extrapolate_position(&state, 0), 100);
+  TEST_EQ(protocol_extrapolate_position(&state, 1), 101);
+  TEST_EQ(protocol_extrapolate_position(&state, 5), 105);
+  TEST_EQ(protocol_extrapolate_position(&state, 60), 160);
+
+  /* Every other state freezes the clock at the confirmed value. */
+  state.playback_state = (uint8_t)PLAYBACK_PAUSED;
+  TEST_EQ(protocol_extrapolate_position(&state, 30), 100);
+
+  state.playback_state = (uint8_t)PLAYBACK_BUFFERING;
+  TEST_EQ(protocol_extrapolate_position(&state, 30), 100);
+
+  state.playback_state = (uint8_t)PLAYBACK_IDLE;
+  TEST_EQ(protocol_extrapolate_position(&state, 30), 100);
+
+  state.playback_state = (uint8_t)PLAYBACK_UNKNOWN;
+  TEST_EQ(protocol_extrapolate_position(&state, 30), 100);
+
+  /* A state byte this revision does not model is not "playing" either. */
+  state.playback_state = 42;
+  TEST_EQ(protocol_extrapolate_position(&state, 30), 100);
+
+  /* A NULL state is 0, not a crash. */
+  TEST_EQ(protocol_extrapolate_position(NULL, 30), 0);
+}
+
+/* §10: "Extrapolated position saturates at duration". */
+static void test_extrapolate_saturates_at_duration(void) {
+  CastState state;
+  cast_state_init(&state);
+  state.connected = true;
+  state.playback_state = (uint8_t)PLAYBACK_PLAYING;
+  state.position_seconds = 290;
+  state.duration_seconds = 300;
+
+  TEST_EQ(protocol_extrapolate_position(&state, 9), 299);
+  TEST_EQ(protocol_extrapolate_position(&state, 10), 300);  /* exactly the end */
+  TEST_EQ(protocol_extrapolate_position(&state, 11), 300);  /* one past */
+  TEST_EQ(protocol_extrapolate_position(&state, 5000), 300);
+  TEST_EQ(protocol_extrapolate_position(&state, UINT32_MAX), 300);
+
+  /* A confirmed position already past the duration still renders as the end
+     rather than overshooting. */
+  state.position_seconds = 400;
+  TEST_EQ(protocol_extrapolate_position(&state, 0), 300);
+  TEST_EQ(protocol_extrapolate_position(&state, 60), 300);
+
+  /* Saturation is a playing-only concern: paused still reports the truth. */
+  state.playback_state = (uint8_t)PLAYBACK_PAUSED;
+  TEST_EQ(protocol_extrapolate_position(&state, 60), 400);
+}
+
+/* §10 / §1: duration 0 is live or of unknown length, so there is nothing to
+   saturate against and the clock keeps counting. */
+static void test_extrapolate_unknown_duration(void) {
+  CastState state;
+  cast_state_init(&state);
+  state.connected = true;
+  state.playback_state = (uint8_t)PLAYBACK_PLAYING;
+  state.position_seconds = 10;
+  state.duration_seconds = 0;
+
+  TEST_EQ(protocol_extrapolate_position(&state, 0), 10);
+  TEST_EQ(protocol_extrapolate_position(&state, 50), 60);
+  TEST_EQ(protocol_extrapolate_position(&state, 100000), 100010);
+
+  /* A live stream that has been playing for hours must not wrap to a small
+     number; the sum saturates at UINT32_MAX instead. */
+  state.position_seconds = UINT32_MAX - 5u;
+  TEST_EQ(protocol_extrapolate_position(&state, 5), UINT32_MAX);
+  TEST_EQ(protocol_extrapolate_position(&state, 6), UINT32_MAX);
+  TEST_EQ(protocol_extrapolate_position(&state, UINT32_MAX), UINT32_MAX);
+
+  /* Still frozen when not playing, duration or no duration. */
+  state.position_seconds = 10;
+  state.playback_state = (uint8_t)PLAYBACK_PAUSED;
+  TEST_EQ(protocol_extrapolate_position(&state, 100), 10);
+}
+
+/* The invariant main.c relies on: resetting the base from every STATUS keeps
+   the displayed value from ever running past a confirmed one. */
+static void test_extrapolate_resets_from_confirmed_base(void) {
+  CastState state;
+  cast_state_init(&state);
+  state.connected = true;
+  state.playback_state = (uint8_t)PLAYBACK_PLAYING;
+  state.duration_seconds = 600;
+
+  /* Four seconds of local ticking off a base of 100... */
+  state.position_seconds = 100;
+  TEST_EQ(protocol_extrapolate_position(&state, 4), 104);
+
+  /* ...then a STATUS says the phone is really at 102. The new base wins and
+     elapsed restarts at 0 — the display steps back, it does not keep its own
+     optimistic count. */
+  state.position_seconds = 102;
+  TEST_EQ(protocol_extrapolate_position(&state, 0), 102);
+  TEST_EQ(protocol_extrapolate_position(&state, 1), 103);
+}
+
+/* ------------------------------------------------------------ format_time */
+
+/* §10: "Time formatting, incl. hours and unknown". */
+static void test_format_time_basic(void) {
+  char out[PROTOCOL_TIME_MAX_BYTES];
+
+  protocol_format_time(0, out, sizeof(out));
+  TEST_STR_EQ(out, "0:00");
+
+  protocol_format_time(1, out, sizeof(out));
+  TEST_STR_EQ(out, "0:01");
+
+  protocol_format_time(9, out, sizeof(out));
+  TEST_STR_EQ(out, "0:09");
+
+  protocol_format_time(59, out, sizeof(out));
+  TEST_STR_EQ(out, "0:59");
+
+  protocol_format_time(60, out, sizeof(out));
+  TEST_STR_EQ(out, "1:00");
+
+  /* The example from protocol.md §7. */
+  protocol_format_time(83, out, sizeof(out));
+  TEST_STR_EQ(out, "1:23");
+
+  protocol_format_time(296, out, sizeof(out));
+  TEST_STR_EQ(out, "4:56");
+
+  /* Minutes are not zero-padded below an hour, seconds always are. */
+  protocol_format_time(605, out, sizeof(out));
+  TEST_STR_EQ(out, "10:05");
+
+  protocol_format_time(3599, out, sizeof(out));
+  TEST_STR_EQ(out, "59:59");
+}
+
+static void test_format_time_hours(void) {
+  char out[PROTOCOL_TIME_MAX_BYTES];
+
+  /* The switch to h:mm:ss happens exactly at one hour. */
+  protocol_format_time(3600, out, sizeof(out));
+  TEST_STR_EQ(out, "1:00:00");
+
+  /* The other example from §7: 1h 2m 3s. */
+  protocol_format_time(3723, out, sizeof(out));
+  TEST_STR_EQ(out, "1:02:03");
+
+  /* Minutes ARE zero-padded once hours are shown. */
+  protocol_format_time(3660, out, sizeof(out));
+  TEST_STR_EQ(out, "1:01:00");
+
+  protocol_format_time(7325, out, sizeof(out));
+  TEST_STR_EQ(out, "2:02:05");
+
+  protocol_format_time(36000, out, sizeof(out));
+  TEST_STR_EQ(out, "10:00:00");
+
+  /* A long live stream: hours are never truncated to two digits. */
+  protocol_format_time(360000, out, sizeof(out));
+  TEST_STR_EQ(out, "100:00:00");
+
+  /* The absolute worst case still fits in PROTOCOL_TIME_MAX_BYTES. */
+  char widest[PROTOCOL_TIME_MAX_BYTES];
+  protocol_format_time(UINT32_MAX - 1u, widest, sizeof(widest));
+  TEST_STR_EQ(widest, "1193046:28:14");
+  TEST_TRUE(strlen(widest) < PROTOCOL_TIME_MAX_BYTES);
+}
+
+static void test_format_time_unknown(void) {
+  char out[PROTOCOL_TIME_MAX_BYTES];
+
+  /* This is what main.c renders for duration_seconds == 0 (§1: live or of
+     unknown length). */
+  protocol_format_time(PROTOCOL_TIME_UNKNOWN, out, sizeof(out));
+  TEST_STR_EQ(out, "--:--");
+
+  /* 0 is a real time, not the unknown sentinel: a track at its start reads
+     "0:00", never "--:--". */
+  protocol_format_time(0, out, sizeof(out));
+  TEST_STR_EQ(out, "0:00");
+  TEST_TRUE(PROTOCOL_TIME_UNKNOWN != 0u);
+}
+
+static void test_format_time_edge_cases(void) {
+  /* Too small a buffer truncates instead of overflowing. */
+  char small[4];
+  memset(small, 'Z', sizeof(small));
+  protocol_format_time(83, small, sizeof(small));
+  TEST_STR_EQ(small, "1:2");
+
+  char tiny[3];
+  protocol_format_time(PROTOCOL_TIME_UNKNOWN, tiny, sizeof(tiny));
+  TEST_STR_EQ(tiny, "--");
+
+  char one[1] = {'Z'};
+  protocol_format_time(83, one, sizeof(one));
+  TEST_EQ(one[0], '\0');
+
+  /* out_size == 0 writes nothing at all. */
+  char untouched[2] = {'Q', 'Q'};
+  protocol_format_time(83, untouched, 0);
+  TEST_EQ(untouched[0], 'Q');
+
+  /* A NULL destination is a no-op, not a crash. */
+  protocol_format_time(83, NULL, 16);
+  TEST_TRUE(true);
+}
+
 /* ---------------------------------------------------------- state mapping */
 
 static void test_known_playback_states(void) {
@@ -698,6 +954,15 @@ int main(void) {
   TEST_RUN(test_copy_utf8_malformed_input);
   TEST_RUN(test_clamp_volume);
   TEST_RUN(test_clamp_volume_delta);
+  TEST_RUN(test_clamp_seek_delta);
+  TEST_RUN(test_extrapolate_only_while_playing);
+  TEST_RUN(test_extrapolate_saturates_at_duration);
+  TEST_RUN(test_extrapolate_unknown_duration);
+  TEST_RUN(test_extrapolate_resets_from_confirmed_base);
+  TEST_RUN(test_format_time_basic);
+  TEST_RUN(test_format_time_hours);
+  TEST_RUN(test_format_time_unknown);
+  TEST_RUN(test_format_time_edge_cases);
   TEST_RUN(test_known_playback_states);
   TEST_RUN(test_status_line_states);
   TEST_RUN(test_status_line_precedence);

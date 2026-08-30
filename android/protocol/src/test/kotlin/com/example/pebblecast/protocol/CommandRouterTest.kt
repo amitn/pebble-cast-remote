@@ -139,14 +139,17 @@ class CommandRouterTest {
     }
 
     @Test
-    fun `a repeated request id suppresses play pause and mute too`() {
+    fun `a repeated request id suppresses play pause, mute and seek too`() {
         router.handle(commandFields(Protocol.CMD_TOGGLE_PLAY_PAUSE, requestId = 2))
         router.handle(commandFields(Protocol.CMD_TOGGLE_PLAY_PAUSE, requestId = 2))
         router.handle(commandFields(Protocol.CMD_TOGGLE_MUTE, requestId = 3))
         router.handle(commandFields(Protocol.CMD_TOGGLE_MUTE, requestId = 3))
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 4, argument = 30))
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 4, argument = 30))
 
         assertEquals(1, cast.playPauseCalls)
         assertEquals(1, cast.muteCalls)
+        assertEquals(1, cast.seekCalls)
     }
 
     @Test
@@ -221,25 +224,124 @@ class CommandRouterTest {
     }
 
     @Test
-    fun `CMD_SEEK_DELTA is answered with ERROR_UNSUPPORTED until phase 2`() {
-        val reply = router.handle(
-            commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1, argument = 30),
-        )
-
-        assertEquals(Protocol.ERROR_UNSUPPORTED, errorCodeOf(reply))
-        assertCompleteStatus(reply)
-        assertEquals(0, cast.totalCommandCalls)
-    }
-
-    @Test
     fun `an unsupported command does not consume its request id`() {
-        // Nothing was applied, so nothing is remembered: when seeking lands, a retry of the same
-        // id must still be able to take effect.
-        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 4, argument = 30))
+        // Nothing was applied, so nothing is remembered: a retry of the same id must still be
+        // able to take effect once that code means something.
+        router.handle(commandFields(command = 99, requestId = 4, argument = 30))
 
         router.handle(commandFields(Protocol.CMD_VOLUME_DELTA, requestId = 4, argument = 5))
 
         assertEquals(1, cast.volumeCalls)
+    }
+
+    // ---- §11.5 seek: dispatched like any other state-changing command ---------------------
+
+    /**
+     * protocol.md §10 "Seek delta clamped to +/-300". Where the seek *lands* — saturating into
+     * `[0, duration]`, refusing live media — is the CastCommands implementation's job (§3): the
+     * router cannot see a duration, so it clamps the delta and hands it over.
+     */
+    @Test
+    fun `the seek delta is clamped to plus or minus three hundred before it reaches the SDK`() {
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1, argument = 100_000))
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 2, argument = -100_000))
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 3, argument = 30))
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 4, argument = -30))
+
+        assertEquals(listOf(300, -300, 30, -30), cast.seekDeltas)
+    }
+
+    @Test
+    fun `a seek is dispatched and answered with a clean complete status`() {
+        val reply = router.handle(
+            commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1, argument = 30),
+        )
+
+        assertEquals(1, cast.seekCalls)
+        assertEquals(listOf(30), cast.seekDeltas)
+        assertEquals(Protocol.MSG_STATUS, reply[Protocol.KEY_MESSAGE_TYPE])
+        assertEquals(Protocol.ERROR_NONE, errorCodeOf(reply))
+        assertEquals(42L, reply[Protocol.KEY_POSITION_SECONDS], "12 + 30, as the fake moved it")
+        assertCompleteStatus(reply)
+    }
+
+    @Test
+    fun `a seek with no argument is a zero delta, not a failure`() {
+        val reply = router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1))
+
+        assertEquals(listOf(0), cast.seekDeltas)
+        assertEquals(Protocol.ERROR_NONE, errorCodeOf(reply))
+    }
+
+    /** protocol.md §10: "Seek participates in duplicate suppression" (§3, §6.2). */
+    @Test
+    fun `a repeated request id applies no second seek`() {
+        val fields = commandFields(Protocol.CMD_SEEK_DELTA, requestId = 9, argument = 30)
+
+        val first = router.handle(fields)
+        val second = router.handle(fields)
+
+        assertEquals(1, cast.seekCalls, "the retry must not reach the Cast SDK")
+        assertEquals(listOf(30), cast.seekDeltas)
+        assertEquals(42L, first[Protocol.KEY_POSITION_SECONDS], "12 + 30")
+        assertEquals(42L, second[Protocol.KEY_POSITION_SECONDS], "and not 72")
+
+        // A suppressed duplicate is not an error, just a fresh snapshot (§11.4).
+        assertEquals(Protocol.MSG_STATUS, second[Protocol.KEY_MESSAGE_TYPE])
+        assertEquals(Protocol.ERROR_NONE, errorCodeOf(second))
+        assertCompleteStatus(second)
+    }
+
+    @Test
+    fun `a new request id seeks again`() {
+        router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1, argument = 30))
+        val reply = router.handle(commandFields(Protocol.CMD_SEEK_DELTA, requestId = 2, argument = 30))
+
+        assertEquals(2, cast.seekCalls)
+        assertEquals(listOf(30, 30), cast.seekDeltas)
+        assertEquals(72L, reply[Protocol.KEY_POSITION_SECONDS], "12 + 30 + 30")
+    }
+
+    /**
+     * The live-media refusal of §3 is the implementation's, but its failure has to survive the
+     * seam: whatever reason it gives reaches the watch as ERROR_COMMAND_FAILED, not
+     * ERROR_UNSUPPORTED.
+     */
+    @Test
+    fun `a failed seek is answered with ERROR_COMMAND_FAILED and its message`() {
+        cast.seekResult = Result.failure(IllegalStateException("Live stream"))
+
+        val reply = router.handle(
+            commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1, argument = 30),
+        )
+
+        assertEquals(1, cast.seekCalls)
+        assertEquals(Protocol.ERROR_COMMAND_FAILED, errorCodeOf(reply))
+        assertEquals("Live stream", reply[Protocol.KEY_ERROR_TEXT])
+        assertCompleteStatus(reply)
+    }
+
+    @Test
+    fun `a seek that throws is mapped to ERROR_COMMAND_FAILED, not propagated`() {
+        cast.throwOnCommand = IllegalStateException("SDK exploded")
+
+        val reply = router.handle(
+            commandFields(Protocol.CMD_SEEK_DELTA, requestId = 1, argument = 30),
+        )
+
+        assertEquals(Protocol.ERROR_COMMAND_FAILED, errorCodeOf(reply))
+        assertCompleteStatus(reply)
+    }
+
+    @Test
+    fun `a failed seek still consumes its request id, so a retry cannot double-apply`() {
+        cast.seekResult = Result.failure(IllegalStateException("Live stream"))
+        val fields = commandFields(Protocol.CMD_SEEK_DELTA, requestId = 6, argument = 30)
+
+        router.handle(fields)
+        router.handle(fields)
+
+        assertEquals(1, cast.seekCalls)
     }
 
     @Test
@@ -309,6 +411,7 @@ class CommandRouterTest {
             commandFields(Protocol.CMD_VOLUME_DELTA, requestId = 3, argument = 5), // a retry
             commandFields(Protocol.CMD_TOGGLE_MUTE, requestId = 4),
             commandFields(Protocol.CMD_SEEK_DELTA, requestId = 5, argument = 30),
+            commandFields(Protocol.CMD_SEEK_DELTA, requestId = 5, argument = 30), // a retry
             commandFields(command = 200, requestId = 6),
             commandFields(Protocol.CMD_GET_STATUS, requestId = 7, version = 42),
             commandFields(Protocol.CMD_GET_STATUS, requestId = 8) - Protocol.KEY_REQUEST_ID,

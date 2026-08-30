@@ -64,9 +64,15 @@ screen with no way back.
 | 2 | `CMD_TOGGLE_PLAY_PAUSE` | — | |
 | 3 | `CMD_VOLUME_DELTA` | signed percentage points | Sender emits ±5; receiver clamps to `[-20, +20]` |
 | 4 | `CMD_TOGGLE_MUTE` | — | |
-| 5 | `CMD_SEEK_DELTA` | signed seconds | Phase 2; receiver answers `ERROR_UNSUPPORTED` for now |
+| 5 | `CMD_SEEK_DELTA` | signed seconds | Sender emits ±30; receiver clamps to `[-300, +300]` |
 
 Unknown command codes → `ERROR_UNSUPPORTED`. Never crash, never guess.
+
+**Seeking.** The receiver clamps the resulting position into `[0, duration]` rather than
+rejecting an overshoot, so holding the button near either end saturates instead of erroring.
+Media with `duration_seconds == 0` is live or of unknown length and cannot be seeked: answer
+`ERROR_COMMAND_FAILED` with a short reason. Seek is state-changing, so it participates in
+duplicate suppression like every other command except `CMD_GET_STATUS`.
 
 ## 4. Playback states
 
@@ -158,6 +164,19 @@ uint8_t protocol_clamp_volume(int32_t percent);
 /* Clamp a volume delta to -20..+20 (§3). */
 int32_t protocol_clamp_volume_delta(int32_t delta);
 
+/* Clamp a seek delta to -300..+300 seconds (§3). */
+int32_t protocol_clamp_seek_delta(int32_t delta);
+
+/* Position the watch shows between snapshots. A STATUS arrives every few seconds at
+   most (§6), so the watch advances the last confirmed position locally while playing.
+   Returns base_seconds + elapsed_seconds, saturated at duration_seconds when duration
+   is known (non-zero). Only advances when playback_state is PLAYBACK_PLAYING; any other
+   state returns base_seconds unchanged. Pure: the caller supplies elapsed time. */
+uint32_t protocol_extrapolate_position(const CastState *state, uint32_t elapsed_seconds);
+
+/* "1:23" or "1:02:03" into out. Writes "--:--" when seconds are unknown. */
+void protocol_format_time(uint32_t seconds, char *out, size_t out_size);
+
 /* True if the byte is a playback state this revision models (0..4). */
 bool protocol_is_known_playback_state(uint8_t value);
 
@@ -244,6 +263,9 @@ class RequestDeduplicator(capacity: Int = 8) {
 object Clamp {
     fun volumePercent(value: Int): Int
     fun volumeDelta(value: Int): Int
+    fun seekDelta(value: Int): Int
+    /** Absolute seek target in ms saturated into `[0, durationMs]`; null when unseekable. */
+    fun seekTargetMs(positionMs: Long, durationMs: Long, deltaSeconds: Int): Long?
 }
 ```
 
@@ -281,6 +303,18 @@ From `README_ARCH.md` §15, assigned to the side that can actually assert it:
 | Status line precedence (error > disconnected > state) | ✓ | |
 | Request ID wraps to 1, never 0 | ✓ | |
 | UUID matches this document | ✓ | ✓ |
+| Seek delta clamped to ±300 | ✓ | ✓ |
+| Seek clamps into `[0, duration]`, does not error | | ✓ |
+| Seek on live media (`duration <= 0`) fails cleanly | | ✓ |
+| Seek participates in duplicate suppression | | ✓ |
+| Position extrapolates only while playing | ✓ | |
+| Extrapolated position saturates at duration | ✓ | |
+| Time formatting, incl. hours and unknown | ✓ | |
+
+Those last two are the seek *policy*, which `CommandRouter` cannot assert because it never
+sees a duration. Rather than leave them untested in the app module, the arithmetic lives in
+`Clamp.seekTargetMs` — three integers, no SDK — which `CastController` calls. The router
+never calls it. That keeps the app module glue while making the policy testable.
 
 ## 11. Command routing — the seam between logic and the Cast SDK
 
@@ -294,6 +328,8 @@ interface CastCommands {
     fun togglePlayPause(): Result<Unit>
     fun changeVolume(deltaPercent: Int): Result<Unit>
     fun toggleMute(): Result<Unit>
+    /** Relative seek in seconds. Fails on live/unknown-duration media (§3). */
+    fun seek(deltaSeconds: Int): Result<Unit>
     fun snapshot(): CastSnapshot
 }
 
@@ -316,7 +352,8 @@ class CommandRouter(
 4. A state-changing command whose request ID was already applied → a snapshot with no
    second side effect (§6.2). The volume must not move twice.
 5. Otherwise dispatch, `markApplied`, and map a `Result.failure` to `ERROR_COMMAND_FAILED`
-   — or `ERROR_UNSUPPORTED` for an unknown or not-yet-implemented command code.
+   — or `ERROR_UNSUPPORTED` for an unknown command code. `CMD_SEEK_DELTA` is now dispatched
+   like any other command; it is no longer answered `ERROR_UNSUPPORTED`.
 6. Always return a complete `STATUS` field map (§6.4).
 
 `CastController` in the app module is then a thin `CastCommands` implementation with no

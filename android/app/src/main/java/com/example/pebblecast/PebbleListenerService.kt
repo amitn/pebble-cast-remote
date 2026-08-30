@@ -59,6 +59,10 @@ class PebbleListenerService : BasePebbleListenerService() {
     private val router by lazy { CommandRouter(controller) }
 
     override fun onDestroy() {
+        // The link is gone, so the push service has nothing left to push to. Stopping it here
+        // as well as in onAppClosed covers the path where the host app unbinds without ever
+        // telling us the watch app closed.
+        StatusPushService.stop(applicationContext)
         WatchLink.clear()
         super.onDestroy()
     }
@@ -110,16 +114,26 @@ class PebbleListenerService : BasePebbleListenerService() {
         if (watchappUUID != Protocol.APP_UUID) return
         WatchLink.remember(watch)
         WatchLink.appOpen = true
+        // The watch app is open, so unsolicited Cast pushes are wanted from now until it closes
+        // -- including while the phone UI is gone, which is the whole point of the service
+        // (README_ARCH.md §9). It owns CastSessionObserver; nothing else in this process does.
+        // Internally gated on Play services, so a phone that cannot cast starts nothing.
+        StatusPushService.start(applicationContext)
         publishUnsolicitedSnapshot()
     }
 
     /**
-     * The watch app was closed: stop periodic publishing to save both batteries
-     * (README_ARCH.md §9). This is what gates [CastSessionObserver]'s position ticker.
+     * The watch app was closed: stop publishing to save both batteries (README_ARCH.md §9).
+     * This both clears the flag that gates [CastSessionObserver]'s position ticker and shuts
+     * down [StatusPushService], which owns that observer.
      */
     override fun onAppClosed(watchappUUID: UUID, watch: WatchIdentifier) {
         if (watchappUUID != Protocol.APP_UUID) return
         WatchLink.appOpen = false
+        // Stop the foreground service outright rather than merely muting it: an ongoing
+        // notification and a registered Cast listener that outlive the watch app are a battery
+        // complaint. The next onAppOpened brings both back.
+        StatusPushService.stop(applicationContext)
     }
 
     /**

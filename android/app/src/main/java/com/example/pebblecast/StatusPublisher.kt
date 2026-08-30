@@ -189,7 +189,7 @@ class StatusPublisher(
 
         /**
          * Process-wide, because there are two publishers: one owned by
-         * [PebbleListenerService] answering watch commands and one owned by [MainActivity]
+         * [PebbleListenerService] answering watch commands and one owned by [StatusPushService]
          * pushing Cast events. They share a single AppMessage link, so two overlapping sends
          * could interleave dictionaries and let an older snapshot land after a newer one.
          */

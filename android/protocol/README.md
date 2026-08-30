@@ -98,7 +98,7 @@ render.
 
 ## The contract this module owes the app module
 
-`CastController` in `android/app/` implements `CastCommands` — four methods, no branching worth
+`CastController` in `android/app/` implements `CastCommands` — five methods, no branching worth
 testing on a device — and the listener service does:
 
 ```kotlin
@@ -114,7 +114,9 @@ those onto `PebbleDictionaryItem` is the app module's job; this module never lea
 
 `src/test/kotlin/...` covers every Kotlin row of protocol.md §10 and the whole §11 `handle`
 contract in order: malformed decode, version mismatch, `CMD_GET_STATUS` exempt from dedup, a
-repeated request ID applying no second volume change, unknown command and `CMD_SEEK_DELTA` →
+repeated request ID applying no second volume change or second seek, an unknown command →
 `ERROR_UNSUPPORTED`, `Result.failure` → `ERROR_COMMAND_FAILED`, and that every reply is a
-complete status. `ProtocolTest` asserts the UUID literal from protocol.md §0, which is the
+complete status. The two seek rows of §10 that need a duration — saturating into `[0, duration]`
+and refusing live media — are asserted against the real `CastCommands` in the app module, since
+the router never sees one. `ProtocolTest` asserts the UUID literal from protocol.md §0, which is the
 tripwire against drift between this module and `watch/package.json`.

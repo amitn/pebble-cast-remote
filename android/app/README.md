@@ -36,14 +36,61 @@ Nothing has run on a device or an emulator. Every runtime claim in this file is 
 | `CastController.kt` | The **only** class that touches the Cast control surface. Implements `CastCommands` (protocol.md §11) and adds `loadMedia` (§10). |
 | `PebbleListenerService.kt` | The exported bound service. UUID check, dictionary → `Map<Int, Any?>`, `CommandRouter.handle`, send the reply. Glue only. Also hosts `WatchLink`. |
 | `StatusPublisher.kt` | `Map<Int, Any>` → PebbleKit dictionary items → the wire. Owns the key→wire-type table from protocol.md §1. |
-| `CastSessionObserver.kt` | `SessionManagerListener` + `RemoteMediaClient.Callback`, with the coalescing/rate-limit policy from §9. |
-| `MainActivity.kt` | Cast button, `CastContext` init, test-media field. |
+| `CastSessionObserver.kt` | `SessionManagerListener` + `RemoteMediaClient.Callback`, with the coalescing/rate-limit policy from §9. Owned by `StatusPushService` and by nothing else. |
+| `StatusPushService.kt` | Foreground service that owns the observer, so status pushes survive the phone UI being closed. Runs only while the watch app is open. |
+| `CastAvailability.kt` | The one Play-services probe. Both the UI and the service gate every Cast entry point on it. |
+| `MainActivity.kt` | Cast button, `CastContext` init, test-media field, one-shot `POST_NOTIFICATIONS` request. |
 
 **All decision logic lives in `android/protocol/`,** not here: version checks, dedup,
 dispatch, error mapping and the "always a complete STATUS" rule are `CommandRouter`'s, and
 they are unit-tested there against a fake `CastCommands` on a plain JDK (113 tests, green).
 That is why this module has no tests worth writing — if you are about to add an `if` about a
 command code to `PebbleListenerService`, it belongs in the router instead.
+
+## Background status pushes
+
+Inbound commands never needed this: the Pebble/Core host app *binds* `PebbleListenerService`, so
+a button press reaches this process whether or not anyone is looking at the phone. The **push**
+side was the gap — `CastSessionObserver` was registered between `MainActivity.onStart` and
+`onStop`, so a track change, a pause from another remote, or a session ending on the receiver
+stopped reaching the watch the moment the phone went in a pocket, leaving the watch showing
+confidently stale metadata (README_ARCH.md §12's named failure mode).
+
+`StatusPushService` now owns the observer. Its lifecycle is tied to the **watch** app, not to the
+phone app, per README_ARCH.md §9:
+
+| Event | Action |
+|---|---|
+| `PebbleListenerService.onAppOpened` | `StatusPushService.start` — the watch is listening, so push. |
+| `MainActivity.onStart` | Fallback start, **only** if the watch app is open and the service is not already running (see the API 31+ note below). |
+| `PebbleListenerService.onAppClosed` | `stopService` — not "mute it", stop it. An ongoing notification and a live Cast listener outliving the watch app is a battery complaint. |
+| `PebbleListenerService.onDestroy` | `stopService`, for the path where the host unbinds without an `onAppClosed`. |
+| System kills the process | `START_NOT_STICKY`. The watch app opening again is what should restart this, not the service reappearing into a world with no listener. |
+
+Decisions worth knowing before changing any of it:
+
+* **One owner, never two.** `MainActivity` no longer constructs an observer or a publisher. Two
+  observers would register two `SessionManagerListener`s and two `RemoteMediaClient.Callback`s and
+  put two AppMessages on the wire per Cast event, on a link whose whole budget is a few hundred
+  bytes. `MainActivity`'s "publish now" after a media load goes through
+  `StatusPushService.requestPublish()`, which is a no-op when the service is not running — the
+  honest answer, because with the watch app closed there is nobody to tell.
+* **`foregroundServiceType="connectedDevice"`**, not `dataSync`. `dataSync` foreground services on
+  Android 15 (this app targets 35) are capped at roughly six hours per day and are then stopped by
+  the system, which would silently kill the push side mid-session. `connectedDevice` is also the
+  honest description: continuing an action the user started on an external device.
+* **The `castAvailable` guard survives into the service.** `StatusPushService.start` and its
+  `onStartCommand` both go through `CastAvailability`, so a phone without usable Play services
+  starts no Cast work from the background either — it stops itself instead of throwing out of
+  `CastContext.getSharedInstance`.
+* **`POST_NOTIFICATIONS` denial is cosmetic, by construction.** It is requested once from
+  `MainActivity`, with no result callback and no retry, and nothing anywhere checks whether it was
+  granted. A denial hides the ongoing notification; Android still runs the foreground service, so
+  the pushes keep working.
+* **Every failure path degrades instead of crashing.** `startForeground` is wrapped and, if it is
+  refused, the service stops itself immediately — which is also what keeps the
+  "`startForegroundService` must be followed by `startForeground`" promise instead of taking a
+  `RemoteServiceException` five seconds later.
 
 ## Build and run
 
@@ -129,6 +176,11 @@ The listener service's override signatures were also matched against the officia
 `onMessageReceived(UUID, PebbleDictionary, WatchIdentifier): ReceiveResult` suspending,
 `onAppOpened`/`onAppClosed` not suspending, `ReceiveResult.Ack` referenced as an object.
 
+`RemoteMediaClient.seek(MediaSeekOptions)` exists alongside the deprecated `seek(long)` (javap
+shows all four overloads: `seek(long)`, `seek(MediaSeekOptions)`, `seek(long, int)`,
+`seek(long, int, JSONObject)`), so `CastController.seek` uses the non-deprecated options form with
+`RESUME_STATE_UNCHANGED`. `MediaSeekOptions.Builder` has `setPosition`/`setResumeState`/`build`.
+
 `RemoteMediaClient.getPlayerState()` exists (the code no longer goes via `mediaStatus`),
 `load(MediaLoadRequestData)` exists, `MediaMetadata.KEY_TITLE`/`getString` exist,
 `SessionManagerListener` has exactly the nine implemented methods, and
@@ -158,6 +210,38 @@ The listener service's override signatures were also matched against the officia
    `Content-Type: video/mp4`, and a `206` response to a range request so the receiver can
    seek. Re-check it before a first end-to-end run: this is exactly the failure that
    masquerades as broken Cast discovery.
+6. **Starting a foreground service from the background.** `onAppOpened` can arrive while this
+   process is fully backgrounded, and API 31+ refuses `startForegroundService` from the background
+   without an exemption. Being bound by the Pebble/Core host app may or may not qualify — the
+   companion-device exemption belongs to the *companion manager* app, which is Pebble/Core, not
+   this one. Marked `// VERIFY:` in `StatusPushService`. Both the start and the `startForeground`
+   are wrapped: a refusal is logged, the service stops itself, and opening the phone app (a
+   visible app may always start one) repairs it. If devices refuse it routinely, the options are
+   an explicit user-facing "keep the watch updated" toggle started from the UI, or asking upstream
+   whether the host app can start us.
+7. **The API 34+ prerequisite permission for `connectedDevice`.** Android additionally requires a
+   `connectedDevice` foreground service to hold one of `CHANGE_NETWORK_STATE`, `CHANGE_WIFI_STATE`,
+   `CHANGE_WIFI_MULTICAST_STATE`, `NFC`, `TRANSMIT_IR`, `UWB_RANGING`, a granted `BLUETOOTH_*`
+   runtime permission, or an attached USB device. `ACCESS_WIFI_STATE`, which this app already had,
+   is **not** on that list, so `CHANGE_NETWORK_STATE` is declared solely to satisfy it (install
+   time, no prompt, nothing in this app calls it). Marked `// VERIFY:` in the manifest, because the
+   exact list has moved between releases. Getting it wrong is a `SecurityException` from
+   `startForeground()` on API 34+, which the service catches — so that exception in logcat means
+   re-read this list rather than debugging Cast.
+8. **`android.R.drawable.stat_notify_sync` as the notification icon.** Compile-checked, but it is a
+   framework drawable standing in for an app icon this module does not have. Replace with a real
+   monochrome icon before any release.
+9. **The two seek rows protocol.md §10 hands to this module** — "seek clamps into `[0, duration]`,
+   does not error" and "seek on live media fails cleanly" — are **enforced in code but verified by
+   inspection only**, because this module has no test suite and the arithmetic sits between two
+   Cast SDK calls (`approximateStreamPosition`, `mediaInfo.streamDuration`) that cannot be faked
+   without one. The code does both: a non-positive `durationMs` fails with
+   `"Live media cannot be seeked"` before any seek is attempted, and the target is
+   `(position + delta*1000).coerceIn(0L, durationMs)`. Making it genuinely testable means either
+   adding a JVM test framework here (which the module has deliberately avoided) or lifting the
+   three-argument clamp into the protocol module as a pure function the router does not call.
+   Prefer the second if it is ever worth doing. Until then, items 22-24 below are the real check.
+
 ## Must be verified on real hardware
 
 Emulators do not reproduce Bluetooth, background execution, multicast discovery, or real
@@ -201,3 +285,23 @@ receiver behaviour (README_ARCH.md §12). In rough order:
     arrived unnoticed through manifest merging.
 21. Nothing sensitive in logcat: no signed media URLs, no tokens, no media titles from a
     private library.
+
+**Seek (protocol.md §3) — the two rows §10 assigns to this module**
+
+22. Long Up/Down moves position by 30 s and the watch updates from the returned STATUS.
+23. Holding the button near either end **saturates** at 0 and at the duration rather than showing
+    an error.
+24. Seeking a live stream (`duration == 0`) shows "Live media cannot be seeked" and does not move.
+
+**Background pushes**
+
+25. With the watch app open, background the phone app, then change playback from another remote or
+    the receiver itself: the watch updates, and the ongoing notification is visible in the shade.
+26. Close the watch app: the notification disappears within a second or two and no further
+    AppMessages are sent. Confirm with `adb shell dumpsys activity services com.example.pebblecast`
+    that no service is left running.
+27. Deny `POST_NOTIFICATIONS` and repeat 25: pushes must still arrive, with no notification and no
+    crash.
+28. Check logcat for `Could not enter the foreground` (open item 7) and
+    `Could not start the push service` (open item 6) — both are silent degradations by design and
+    only logcat shows them.

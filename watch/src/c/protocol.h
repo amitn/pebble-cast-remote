@@ -90,6 +90,24 @@ typedef enum {
 #define PROTOCOL_VOLUME_DELTA_LIMIT 20
 #define PROTOCOL_VOLUME_MAX 100
 
+/* protocol.md §3 — the seek step a watch button emits, and the limit the
+   phone clamps a seek delta to. */
+#define PROTOCOL_SEEK_STEP 30
+#define PROTOCOL_SEEK_DELTA_LIMIT 300
+
+/* The sentinel protocol_format_time() renders as "--:--".
+
+   The wire has no "unknown" encoding for a *position*, and only DURATION
+   uses 0 for "unknown or live" (§1). Overloading 0 inside this function
+   would make a legitimate position of 0 render as "--:--" for the first
+   second of every track, so the sentinel is explicit and out of band, and
+   the caller maps `duration_seconds == 0` onto it. */
+#define PROTOCOL_TIME_UNKNOWN 0xFFFFFFFFu
+
+/* Bytes a protocol_format_time() output buffer needs to never truncate:
+   "1193046:02:03" (UINT32_MAX seconds) plus the NUL. */
+#define PROTOCOL_TIME_MAX_BYTES 16
+
 /* The watch's view of the world: exactly the phone -> watch keys of a STATUS. */
 typedef struct {
   bool connected;
@@ -119,6 +137,33 @@ uint8_t protocol_clamp_volume(int32_t percent);
 
 /* Clamp a volume delta to -20..+20 (protocol.md §3). */
 int32_t protocol_clamp_volume_delta(int32_t delta);
+
+/* Clamp a seek delta to -300..+300 seconds (protocol.md §3). The phone
+   clamps too; doing it here as well keeps a bad watch build from ever
+   putting an out-of-range ARGUMENT on the wire. */
+int32_t protocol_clamp_seek_delta(int32_t delta);
+
+/* Position the watch shows between snapshots. A STATUS arrives every few
+   seconds at most (protocol.md §6), so the watch advances the last confirmed
+   position locally while playing.
+
+   Returns position_seconds + elapsed_seconds, saturated at duration_seconds
+   when the duration is known (non-zero). A duration of 0 is live or of
+   unknown length, so the sum is returned unbounded (it saturates only at
+   UINT32_MAX). Advances only when playback_state is PLAYBACK_PLAYING; every
+   other state returns position_seconds unchanged, so a pause freezes the
+   clock. A NULL state yields 0.
+
+   Pure: the caller supplies the elapsed time and resets the base from every
+   STATUS, so the extrapolation can never drift past a confirmed value. */
+uint32_t protocol_extrapolate_position(const CastState *state,
+                                       uint32_t elapsed_seconds);
+
+/* Writes "1:23", or "1:02:03" once the value reaches an hour, into out
+   (out_size incl. NUL). PROTOCOL_TIME_UNKNOWN writes "--:--". Truncates on a
+   UTF-8 boundary rather than overflowing; out == NULL or out_size == 0 writes
+   nothing. Give it PROTOCOL_TIME_MAX_BYTES to never truncate. */
+void protocol_format_time(uint32_t seconds, char *out, size_t out_size);
 
 /* True if the byte is a playback state this revision models (0..4). */
 bool protocol_is_known_playback_state(uint8_t value);

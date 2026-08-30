@@ -1,7 +1,7 @@
 package com.example.pebblecast.protocol
 
 /**
- * The only four verbs that actually touch Google's Cast SDK (protocol.md §11).
+ * The only verbs that actually touch Google's Cast SDK (protocol.md §11).
  *
  * `CastController` in the app module implements this against `CastSession` /
  * `RemoteMediaClient` and contains no branching worth testing on a device; everything
@@ -15,6 +15,17 @@ interface CastCommands {
     fun togglePlayPause(): Result<Unit>
     fun changeVolume(deltaPercent: Int): Result<Unit>
     fun toggleMute(): Result<Unit>
+
+    /**
+     * Relative seek in seconds; [deltaSeconds] arrives already clamped to `[-300, +300]` (§3).
+     *
+     * Where that lands is the implementation's business, because only it can see the duration:
+     * it saturates the resulting position into `[0, duration]` rather than rejecting an
+     * overshoot, and fails with a short reason on live or unknown-length media
+     * (`duration_seconds == 0`), which cannot be seeked (§3).
+     */
+    fun seek(deltaSeconds: Int): Result<Unit>
+
     fun snapshot(): CastSnapshot
 }
 
@@ -68,9 +79,13 @@ class CommandRouter(
             return statusReply(message.requestId)
         }
 
-        // §11.5. Unsupported codes are rejected BEFORE markApplied: nothing was applied, so
-        // there is nothing to remember, and a later revision that implements seeking will still
-        // honour a retry of the same request ID.
+        // §11.5. An unknown code is rejected BEFORE markApplied: nothing was applied, so there is
+        // nothing to remember, and a revision that implements that code will still honour a retry
+        // of the same request ID.
+        //
+        // Seeking is dispatched like any other state-changing verb. The router clamps the delta
+        // (§3) and stops there: saturating the resulting position into [0, duration] and refusing
+        // live media both need a duration, which is on the far side of this seam.
         val outcome: Result<Unit> = when (message.command) {
             Protocol.CMD_TOGGLE_PLAY_PAUSE -> attempt { commands.togglePlayPause() }
 
@@ -80,7 +95,7 @@ class CommandRouter(
             Protocol.CMD_TOGGLE_MUTE -> attempt { commands.toggleMute() }
 
             Protocol.CMD_SEEK_DELTA ->
-                return errorReply(Protocol.ERROR_UNSUPPORTED, TEXT_SEEK_UNSUPPORTED, message.requestId)
+                attempt { commands.seek(Clamp.seekDelta(message.argument)) }
 
             else ->
                 return errorReply(Protocol.ERROR_UNSUPPORTED, TEXT_UNSUPPORTED, message.requestId)
@@ -125,7 +140,6 @@ class CommandRouter(
 
     private companion object {
         const val TEXT_VERSION_MISMATCH = "Update phone/watch app"
-        const val TEXT_SEEK_UNSUPPORTED = "Seek not supported yet"
         const val TEXT_UNSUPPORTED = "Unsupported command"
         const val TEXT_COMMAND_FAILED = "Command failed"
 

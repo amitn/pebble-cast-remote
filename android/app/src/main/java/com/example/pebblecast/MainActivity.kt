@@ -1,5 +1,8 @@
 package com.example.pebblecast
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Menu
@@ -8,7 +11,6 @@ import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.common.ConnectionResult
@@ -26,21 +28,21 @@ import com.google.android.gms.common.GoogleApiAvailability
  *     owns — the companion has to put something playable on the receiver before the watch
  *     has anything to remote-control.
  *
- * Watch traffic does not depend on this Activity being open: commands arrive at
- * [PebbleListenerService]. What this Activity owns is the *push* side — [CastSessionObserver]
- * is registered only while the UI is started (README_ARCH.md §7), so unsolicited status
- * pushes stop when the user leaves. Making them survive in the background is a Phase 3
- * concern and needs a foreground service, not a leaked listener.
+ * Watch traffic does not depend on this Activity being open. Commands arrive at
+ * [PebbleListenerService], which the Pebble/Core host app binds; unsolicited status pushes are
+ * owned by [StatusPushService], which registers [CastSessionObserver] for exactly as long as the
+ * watch app is open (README_ARCH.md §9).
+ *
+ * **This Activity deliberately owns no observer of its own.** It used to register one between
+ * `onStart` and `onStop`, and that is now the service's job alone — two observers would mean two
+ * `SessionManagerListener`s and two AppMessages per Cast event. What is left here is a fallback
+ * start: API 31+ can refuse a foreground service started from the background, and a visible
+ * Activity is unambiguously allowed to start one, so if the watch app is open and the push
+ * service is not running, opening this screen repairs it.
  */
 class MainActivity : AppCompatActivity() {
 
     private val controller by lazy { CastController(applicationContext) }
-    private val publisher by lazy { StatusPublisher(applicationContext, lifecycleScope) }
-    private val observer by lazy {
-        // lifecycleScope dispatches on the main thread, which is what the Cast reads inside
-        // the observer require.
-        CastSessionObserver(applicationContext, controller, publisher, lifecycleScope)
-    }
 
     /**
      * False when Google Play services is missing or too old. Every Cast entry point is gated
@@ -69,6 +71,8 @@ class MainActivity : AppCompatActivity() {
         // only if Play services can actually support it. `getSharedInstance(Context)` throws
         // IllegalStateException when Play services is missing or out of date, so calling it
         // unguarded crashes such a device at launch.
+        requestNotificationPermissionIfNeeded()
+
         castAvailable = initialiseCast()
         if (!castAvailable) {
             statusLabel.text = getString(R.string.error_cast_unavailable)
@@ -77,15 +81,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * Asks once for `POST_NOTIFICATIONS` (a runtime permission from API 33) so that
+     * [StatusPushService]'s ongoing notification is actually visible.
+     *
+     * **Nothing depends on the answer.** A denial hides that notification; the foreground service
+     * still runs and status still reaches the watch. There is no result callback and no retry
+     * here on purpose: re-asking a user who said no is the behaviour that gets an app muted.
+     */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        runCatching {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        }.onFailure { error ->
+            Log.w(TAG, "Notification permission request failed: ${error.message}")
+        }
+    }
+
+    /**
      * @return true if [CastContext] initialised. Never throws: a phone that cannot cast is a
      * supported state here, not a crash.
      */
     private fun initialiseCast(): Boolean {
-        val availability = GoogleApiAvailability.getInstance()
-        val status = availability.isGooglePlayServicesAvailable(this)
+        // The same probe [StatusPushService] uses, so the phone UI and the background pushes
+        // can never disagree about whether this device can cast.
+        val status = CastAvailability.playServicesStatus(this)
         if (status != ConnectionResult.SUCCESS) {
             Log.w(TAG, "Google Play services unavailable (status=$status); Cast disabled")
-            // Offers the user the install/update/enable path when there is one.
+            val availability = GoogleApiAvailability.getInstance()
+            // Offers the user the install/update/enable path when there is one. This is the one
+            // thing an Activity can do that the service cannot, which is why the dialog stays
+            // here and only the probe is shared.
             if (availability.isUserResolvableError(status)) {
                 availability.getErrorDialog(this, status, REQUEST_PLAY_SERVICES)?.show()
             }
@@ -99,14 +129,17 @@ class MainActivity : AppCompatActivity() {
         }.isSuccess
     }
 
+    /**
+     * Fallback start only — see the class KDoc. The service's real trigger is the watch app
+     * opening; this covers the case where that start was refused because the process was in the
+     * background at the time (API 31+). No watch app open means nothing to push to, so nothing
+     * starts.
+     */
     override fun onStart() {
         super.onStart()
-        if (castAvailable) observer.start()
-    }
-
-    override fun onStop() {
-        if (castAvailable) observer.stop()
-        super.onStop()
+        if (castAvailable && WatchLink.appOpen && !StatusPushService.isRunning) {
+            StatusPushService.start(applicationContext)
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -147,7 +180,9 @@ class MainActivity : AppCompatActivity() {
                 // still reject the URL, the MIME type, or the DRM. The truthful answer
                 // arrives through the Cast callback and goes to the watch as a STATUS.
                 statusLabel.text = getString(R.string.status_load_requested)
-                observer.requestPublish()
+                // Reaches the observer only if the push service is live, i.e. only if the watch
+                // app is open. With it closed there is nobody to tell, and this is a no-op.
+                StatusPushService.requestPublish()
             }
             .onFailure { error ->
                 // Never log or display the URL itself: it may be signed (README_ARCH.md §13).
@@ -164,5 +199,6 @@ class MainActivity : AppCompatActivity() {
     private companion object {
         const val TAG = "MainActivity"
         const val REQUEST_PLAY_SERVICES = 9000
+        const val REQUEST_NOTIFICATIONS = 9001
     }
 }

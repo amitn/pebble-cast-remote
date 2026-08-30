@@ -31,4 +31,14 @@
     <string name="status_load_failed">Load failed.</string>
     <string name="error_cast_unavailable">Google Play services is unavailable, so casting is disabled on this device.</string>
     <string name="error_https_required">Use an https:// URL the Chromecast itself can reach.</string>
+    <!--
+      StatusPushService's ongoing notification (README_ARCH.md §9). Kept plain and specific: an
+      ongoing notification the user cannot explain is an uninstall waiting to happen. It appears
+      only while the watch app is open.
+    -->
+    <string name="fgs_channel_name">Watch status updates</string>
+    <string name="fgs_channel_description">Shown while the Pebble app is open and this phone is
+        sending Cast status to your watch.</string>
+    <string name="fgs_notification_title">Pebble Cast Remote</string>
+    <string name="fgs_notification_text">Sending Cast status to your watch</string>
 </resources>

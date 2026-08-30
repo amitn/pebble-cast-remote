@@ -20,9 +20,15 @@ import kotlinx.coroutines.launch
  * Watches the Cast world and publishes STATUS snapshots to the watch when it changes
  * (README_ARCH.md §7 and §9).
  *
- * Owned by [MainActivity]: [start] from `onStart`, [stop] from `onStop`. Registration is
- * strictly paired, because a `SessionManagerListener` that outlives the Activity keeps the
- * Activity alive and keeps publishing after the user has left.
+ * Owned by [StatusPushService], and by nothing else: [start] when that service enters the
+ * foreground, [stop] in its `onDestroy`. Registration is strictly paired, because a
+ * `SessionManagerListener` that outlives its owner keeps publishing to a watch that is no longer
+ * listening.
+ *
+ * It used to be owned by [MainActivity] (`onStart`/`onStop`), which meant every push stopped the
+ * moment the user put the phone away — the gap the service exists to close (README_ARCH.md §9).
+ * Do not re-add a second owner: two observers would register two `SessionManagerListener`s and
+ * two `RemoteMediaClient.Callback`s, and every Cast event would go out twice.
  *
  * ## Why the media callback reference is held, when nothing else is
  * [CastController] deliberately never caches a client (README_ARCH.md §12). This class must,
@@ -174,8 +180,8 @@ class CastSessionObserver(
     /**
      * Reads the snapshot and hands it to the publisher.
      *
-     * Runs on the scope's dispatcher, which [MainActivity] supplies as the main-thread
-     * lifecycle scope — required, because reading the Cast session is a main-thread call.
+     * Runs on the scope's dispatcher, which [StatusPushService] supplies as a main-thread
+     * scope — required, because reading the Cast session is a main-thread call.
      * Sending is the publisher's problem and happens off the main thread.
      */
     private fun publishNow() {

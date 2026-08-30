@@ -23,6 +23,49 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
+    <!--
+      FOREGROUND SERVICE — StatusPushService (README_ARCH.md §9).
+
+      Why a foreground service at all: CastSessionObserver used to be registered only while
+      MainActivity was started, so status pushes to the watch died the moment the phone was
+      pocketed. Inbound commands were never affected (the host app binds PebbleListenerService),
+      but the watch was left showing stale metadata. The service runs ONLY while the watch app is
+      open — started from onAppOpened, stopped from onAppClosed — never indefinitely.
+
+      Type `connectedDevice`: "the app continues an action the user initiated with an external
+      device", which is literally the job — keeping a paired wearable in sync with a Cast session
+      the user is steering from it. `dataSync` was the alternative and was rejected: on Android 15
+      (targetSdk 35) dataSync foreground services are capped at ~6 h per 24 h and are then stopped
+      by the system, which would silently kill the push side mid-session.
+
+      FOREGROUND_SERVICE is the base permission (normal, API 28+); FOREGROUND_SERVICE_CONNECTED_DEVICE
+      is the typed one API 34 additionally requires for this type. Both are install-time.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!--
+      VERIFY: API 34+ also requires a foregroundServiceType=connectedDevice service to hold at
+      least one permission from a prerequisite list (documented as CHANGE_NETWORK_STATE,
+      CHANGE_WIFI_STATE, CHANGE_WIFI_MULTICAST_STATE, NFC, TRANSMIT_IR, UWB_RANGING, a granted
+      BLUETOOTH_* runtime permission, or an attached USB device). ACCESS_WIFI_STATE above is NOT
+      on that list. CHANGE_NETWORK_STATE is declared solely to satisfy it: it is an install-time
+      permission with no runtime prompt and no user-visible entry, and this app calls nothing that
+      uses it. Missing it means a SecurityException from startForeground() on API 34+, which
+      StatusPushService catches and degrades from rather than crashing — so if a device shows that
+      exception, this list is what to re-check. The BLUETOOTH_* route was rejected: it is a runtime
+      prompt for a capability this app does not use (Pebble/Core owns the Bluetooth link).
+    -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+
+    <!--
+      Runtime permission from API 33. Requested once from MainActivity, and NOTHING depends on the
+      answer: a denial only hides StatusPushService's ongoing notification. The foreground service
+      still starts and status still reaches the watch (Android hides the notification, it does not
+      refuse the service).
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
         android:allowBackup="true"
         android:label="@string/app_name"
@@ -68,6 +111,21 @@
                 <action android:name="io.rebble.pebblekit2.RECEIVE_DATA_FROM_WATCH" />
             </intent-filter>
         </service>
+
+        <!--
+             The status-push foreground service. NOT exported: nothing outside this app has any
+             business starting it — it is started from PebbleListenerService.onAppOpened and from
+             MainActivity as a fallback, both in this process.
+
+             android:foregroundServiceType is mandatory from API 34 and must match the type passed
+             to startForeground(); StatusPushService passes
+             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE. See the permission block above
+             for why this type and not dataSync.
+        -->
+        <service
+            android:name=".StatusPushService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <activity
             android:name=".MainActivity"

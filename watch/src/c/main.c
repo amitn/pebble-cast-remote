@@ -6,15 +6,21 @@
  * truncation, which line to show, the next request id) is delegated to
  * protocol.h so it can be tested on the host.
  *
- * Buttons (README_ARCH.md §1):
+ * Buttons (README_ARCH.md §1 and §14 Phase 3):
  *   UP           volume +5
- *   SELECT       play/pause
  *   DOWN         volume -5
+ *   SELECT       play/pause
  *   long SELECT  mute
- *   long UP/DOWN repeat the volume step
+ *   long UP      seek +30s   (CMD_SEEK_DELTA)
+ *   long DOWN    seek -30s   (CMD_SEEK_DELTA)
+ *
+ * See click_config_provider() for the gesture trade-off that seek forced:
+ * UP/DOWN no longer auto-repeat.
  *
  * The watch renders only what a STATUS told it (protocol.md §6.3); a button
- * press never optimistically paints a new state.
+ * press never optimistically paints a new state. The one thing it does compute
+ * locally is the playback position, which protocol_extrapolate_position()
+ * advances between snapshots from a base that every STATUS resets (§6).
  */
 #include <pebble.h>
 
@@ -37,6 +43,14 @@ static uint32_t s_request_id;
 static bool s_have_status;   /* a STATUS (or ERROR) has arrived at least once */
 static bool s_link_failed;   /* the last outbox attempt failed */
 
+/* Position extrapolation (protocol.md §6, README_ARCH.md §9). s_status_time is
+   the wall clock at which s_cast_state.position_seconds was confirmed; the
+   displayed position is that base plus the seconds since. Every inbound
+   message resets the base, so the local clock can never drift past a value
+   the phone confirmed. s_tick_timer exists only while media is playing. */
+static AppTimer *s_tick_timer;
+static time_t s_status_time;
+
 /* TextLayer keeps the pointer it is given, so every buffer below has static
    storage duration. Never pass a stack-local array to text_layer_set_text(). */
 static char s_device_text[DEVICE_NAME_MAX_BYTES];
@@ -50,34 +64,81 @@ static const char k_line_open_companion[] = "Open Android app";
 static const char k_placeholder_device[] = "Cast Remote";
 static const char k_placeholder_title[] = "No media";
 
-/* -------------------------------------------------------------- rendering */
+/* ------------------------------------------------------- position + timer */
 
-static void format_clock(char *out, size_t out_size, uint32_t seconds) {
-  const uint32_t hours = seconds / 3600u;
-  const uint32_t minutes = (seconds / 60u) % 60u;
-  const uint32_t secs = seconds % 60u;
-  if (hours > 0u) {
-    snprintf(out, out_size, "%u:%02u:%02u", (unsigned int)hours,
-             (unsigned int)minutes, (unsigned int)secs);
-  } else {
-    snprintf(out, out_size, "%u:%02u", (unsigned int)minutes,
-             (unsigned int)secs);
+static void render(void);
+
+/* The position to show right now: the last confirmed one, advanced locally by
+   the seconds since it was confirmed. protocol_extrapolate_position() decides
+   whether it may advance at all and where it saturates; all main.c supplies is
+   the elapsed wall-clock time. */
+static uint32_t displayed_position(void) {
+  uint32_t elapsed = 0u;
+  if (s_have_status) {
+    const time_t now = time(NULL);
+    /* A backwards clock (timezone change, NTP step) must not rewind the
+       display, so a negative difference reads as zero elapsed. */
+    if (now > s_status_time) {
+      elapsed = (uint32_t)(now - s_status_time);
+    }
+  }
+  return protocol_extrapolate_position(&s_cast_state, elapsed);
+}
+
+static void cancel_tick(void) {
+  if (s_tick_timer != NULL) {
+    app_timer_cancel(s_tick_timer);
+    s_tick_timer = NULL;
   }
 }
 
-static void render_time_line(void) {
-  if (s_cast_state.duration_seconds > 0u) {
-    char position[16];
-    char duration[16];
-    format_clock(position, sizeof(position), s_cast_state.position_seconds);
-    format_clock(duration, sizeof(duration), s_cast_state.duration_seconds);
-    snprintf(s_time_text, sizeof(s_time_text), "%s / %s", position, duration);
-  } else if (s_cast_state.position_seconds > 0u) {
-    format_clock(s_time_text, sizeof(s_time_text),
-                 s_cast_state.position_seconds);
-  } else {
-    s_time_text[0] = '\0';
+static void tick_callback(void *data) {
+  (void)data;
+  s_tick_timer = NULL;   /* it has fired; the handle is dead */
+  render();              /* re-arms itself via schedule_tick() if still playing */
+}
+
+/* README_ARCH.md §9: no timer runs unless something is actually moving. The
+   second hand is only meaningful while a connected, error-free session is
+   PLAYING; every other state freezes the clock, so the timer is cancelled
+   rather than left ticking against a value that cannot change. */
+static void schedule_tick(void) {
+  const bool advancing = s_have_status && !s_link_failed &&
+                         s_cast_state.error_code == (uint8_t)ERROR_NONE &&
+                         s_cast_state.connected &&
+                         s_cast_state.playback_state == (uint8_t)PLAYBACK_PLAYING;
+  if (!advancing) {
+    cancel_tick();
+    return;
   }
+  if (s_tick_timer == NULL) {
+    s_tick_timer = app_timer_register(1000, tick_callback, NULL);
+  }
+}
+
+/* -------------------------------------------------------------- rendering */
+
+static void render_time_line(void) {
+  const uint32_t position = displayed_position();
+
+  /* Nothing worth a clock: no snapshot yet, or an idle session at 0:00 with
+     no duration. Better a blank line than "0:00 / --:--". */
+  if (!s_have_status ||
+      (s_cast_state.duration_seconds == 0u && position == 0u)) {
+    s_time_text[0] = '\0';
+    return;
+  }
+
+  char position_text[PROTOCOL_TIME_MAX_BYTES];
+  char duration_text[PROTOCOL_TIME_MAX_BYTES];
+  protocol_format_time(position, position_text, sizeof(position_text));
+  /* §1: duration 0 is unknown or live — that is what "--:--" is for. */
+  protocol_format_time((s_cast_state.duration_seconds > 0u)
+                           ? s_cast_state.duration_seconds
+                           : PROTOCOL_TIME_UNKNOWN,
+                       duration_text, sizeof(duration_text));
+  snprintf(s_time_text, sizeof(s_time_text), "%s / %s", position_text,
+           duration_text);
 }
 
 /* Rebuild every static buffer from s_cast_state, then push them at the layers.
@@ -114,6 +175,10 @@ static void render(void) {
     text_layer_set_text(s_volume_layer, s_volume_text);
     text_layer_set_text(s_time_layer, s_time_text);
   }
+
+  /* Every path that can change what the clock is doing ends here, so this is
+     the one place that has to decide whether the timer should be running. */
+  schedule_tick();
 }
 
 /* ----------------------------------------------------------------- layers */
@@ -226,9 +291,12 @@ static void send_command(uint8_t command, int32_t argument) {
     return;
   }
 
-  if (command == (uint8_t)CMD_VOLUME_DELTA ||
-      command == (uint8_t)CMD_SEEK_DELTA) {
+  /* Only the two delta commands carry an argument, and each has its own
+     limit (protocol.md §3): +/-20 points of volume, +/-300 seconds of seek. */
+  if (command == (uint8_t)CMD_VOLUME_DELTA) {
     argument = protocol_clamp_volume_delta(argument);
+  } else if (command == (uint8_t)CMD_SEEK_DELTA) {
+    argument = protocol_clamp_seek_delta(argument);
   } else {
     argument = 0;
   }
@@ -276,13 +344,92 @@ static void select_long_click(ClickRecognizerRef recognizer, void *context) {
   send_command((uint8_t)CMD_TOGGLE_MUTE, 0);
 }
 
+static void up_long_click(ClickRecognizerRef recognizer, void *context) {
+  (void)recognizer;
+  (void)context;
+  send_command((uint8_t)CMD_SEEK_DELTA, PROTOCOL_SEEK_STEP);
+}
+
+static void down_long_click(ClickRecognizerRef recognizer, void *context) {
+  (void)recognizer;
+  (void)context;
+  send_command((uint8_t)CMD_SEEK_DELTA, -PROTOCOL_SEEK_STEP);
+}
+
+/*
+ * GESTURE TRADE-OFF — seek costs the volume auto-repeat. Read before changing.
+ *
+ * There are three buttons and now five commands, and Pebble's click recognizer
+ * will not give one button both a *repeating* click and a *long* click: while
+ * a repeating subscription is held down it keeps firing its own handler, so
+ * the long-click threshold is never reported. The supported pairing is single
+ * click + long click, which is what SELECT (play/pause + mute) already uses.
+ *
+ * The alternatives and why they lost:
+ *
+ *   - Multi-click (double-tap UP/DOWN to seek). window_multi_click_subscribe()
+ *     replaces the single-click handler on that button, so the first tap of a
+ *     double-tap can no longer be a volume step. Worse, it puts a ~300 ms
+ *     recognition delay on *every* volume press.
+ *   - A mode toggle flipping UP/DOWN between volume and seek. The only button
+ *     free to host it is BACK, which is how the user leaves the app; stealing
+ *     it strands them. Hanging it off SELECT would cost play/pause or mute,
+ *     both of which are used far more than seek.
+ *   - Keeping the repeat and deriving seek from the repeat count (hold long
+ *     enough and it "becomes" a seek). It would change the volume several
+ *     times on the way to a seek — a side effect the user did not ask for, and
+ *     one the phone cannot take back.
+ *
+ * So: UP/DOWN are single click + long click. **The volume auto-repeat is gone**
+ * — holding UP no longer ramps the volume, you tap it once per 5 points. That
+ * is the deliberate cost of putting seek on the only gesture left. Volume is
+ * still reachable with one tap and seek needs a 500 ms hold, so the common
+ * action stays the cheap one. It is documented in watch/README.md too.
+ *
+ * 500 ms rather than SELECT's 700 ms: UP/DOWN have no destructive long press
+ * to guard against, and a shorter hold makes seeking feel less sticky.
+ */
 static void click_config_provider(void *context) {
   (void)context;
-  /* Repeating clicks give a held UP/DOWN a volume ramp. */
-  window_single_repeating_click_subscribe(BUTTON_ID_UP, 300, up_click);
-  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 300, down_click);
+  window_single_click_subscribe(BUTTON_ID_UP, up_click);
+  window_long_click_subscribe(BUTTON_ID_UP, 500, up_long_click, NULL);
+  window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
+  window_long_click_subscribe(BUTTON_ID_DOWN, 500, down_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
   window_long_click_subscribe(BUTTON_ID_SELECT, 700, select_long_click, NULL);
+}
+
+/* ----------------------------------------------------------------- haptics */
+
+/* README_ARCH.md §14 Phase 3. The rule is "on a change", not "on a message":
+   the phone re-sends a full snapshot every few seconds while playing (§9), so
+   buzzing per STATUS would make the watch hum continuously. Only a transition
+   the user did not already feel under their thumb is worth a pulse, and the
+   very first snapshot after launch is initial sync rather than a change. */
+static void vibrate_for_change(const CastState *next, bool first_status) {
+  if (first_status) {
+    return;
+  }
+
+  /* A new or different error outranks everything, and gets its own pattern so
+     "it worked" and "it failed" are distinguishable without looking. */
+  if (next->error_code != (uint8_t)ERROR_NONE &&
+      next->error_code != s_cast_state.error_code) {
+    vibes_double_pulse();
+    return;
+  }
+  if (next->error_code != (uint8_t)ERROR_NONE) {
+    return; /* the same error restated — already felt it */
+  }
+
+  /* A confirmed change of what the session is doing. Volume, position and
+     title are deliberately not in this list: volume moves under the user's own
+     finger, and position moves once a second. */
+  if (next->playback_state != s_cast_state.playback_state ||
+      next->connected != s_cast_state.connected ||
+      next->muted != s_cast_state.muted) {
+    vibes_short_pulse();
+  }
 }
 
 /* ------------------------------------------------------------------- inbox */
@@ -345,6 +492,10 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   if (read_uint(dict_find(iter, (uint32_t)KEY_PROTOCOL_VERSION), &scratch) &&
       scratch != (uint32_t)PROTOCOL_VERSION_VALUE) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "protocol version %u", (unsigned int)scratch);
+    if (s_have_status &&
+        s_cast_state.error_code != (uint8_t)ERROR_VERSION_MISMATCH) {
+      vibes_double_pulse();
+    }
     s_cast_state.error_code = (uint8_t)ERROR_VERSION_MISMATCH;
     s_cast_state.error_text[0] = '\0'; /* fall back to the canned line */
     s_have_status = true;
@@ -368,6 +519,11 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     cast_state_init(&next);
   } else {
     next = s_cast_state;
+    /* An ERROR carries no position, but it does reset the extrapolation base
+       below. Freeze the currently displayed value into the base first, so the
+       clock stops where the user last saw it instead of jumping back to the
+       previous STATUS. */
+    next.position_seconds = displayed_position();
   }
 
   const Tuple *tuple;
@@ -434,7 +590,13 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     next.error_code = (uint8_t)ERROR_COMMAND_FAILED;
   }
 
+  vibrate_for_change(&next, !s_have_status);
+
   s_cast_state = next;
+  /* protocol.md §6: the base is reset from every message, so extrapolation
+     always runs forward from the newest confirmed value and can never drift
+     past it. */
+  s_status_time = time(NULL);
   s_have_status = true;
   render();
 
@@ -471,6 +633,8 @@ static void init(void) {
   s_request_id = 0;
   s_have_status = false;
   s_link_failed = false;
+  s_tick_timer = NULL;
+  s_status_time = time(NULL);
 
   s_window = window_create();
   window_set_background_color(s_window, GColorBlack);
@@ -493,6 +657,7 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  cancel_tick();
   app_message_deregister_callbacks();
   destroy_layers(); /* idempotent: window_unload already ran on pop */
   if (s_window != NULL) {

@@ -27,6 +27,9 @@ static const char k_err_generic[] = "Error";
 
 static const char k_muted[] = "Muted";
 
+/* protocol.md §7 — what a time field renders as when it is unknown. */
+static const char k_time_unknown[] = "--:--";
+
 void cast_state_init(CastState *state) {
   if (state == NULL) {
     return;
@@ -107,6 +110,99 @@ int32_t protocol_clamp_volume_delta(int32_t delta) {
     return PROTOCOL_VOLUME_DELTA_LIMIT;
   }
   return delta;
+}
+
+int32_t protocol_clamp_seek_delta(int32_t delta) {
+  if (delta < -PROTOCOL_SEEK_DELTA_LIMIT) {
+    return -PROTOCOL_SEEK_DELTA_LIMIT;
+  }
+  if (delta > PROTOCOL_SEEK_DELTA_LIMIT) {
+    return PROTOCOL_SEEK_DELTA_LIMIT;
+  }
+  return delta;
+}
+
+uint32_t protocol_extrapolate_position(const CastState *state,
+                                       uint32_t elapsed_seconds) {
+  if (state == NULL) {
+    return 0u;
+  }
+
+  const uint32_t base = state->position_seconds;
+
+  /* protocol.md §6.3: the watch renders what a STATUS told it. Advancing the
+     clock while paused, buffering or idle would be inventing state, so every
+     non-playing state hands back the confirmed value untouched. */
+  if (state->playback_state != (uint8_t)PLAYBACK_PLAYING) {
+    return base;
+  }
+
+  uint32_t advanced = base + elapsed_seconds;
+  if (advanced < base) {
+    advanced = 0xFFFFFFFFu; /* unsigned wrap: saturate instead */
+  }
+
+  /* duration_seconds == 0 is live or unknown (§1), so there is nothing to
+     saturate against and the clock just keeps counting up. */
+  if (state->duration_seconds != 0u && advanced > state->duration_seconds) {
+    return state->duration_seconds;
+  }
+  return advanced;
+}
+
+/* Write `value` in decimal, no padding, no leading zero except for 0 itself.
+   Returns the number of bytes written. UINT32_MAX is 10 digits. */
+static size_t write_decimal(char *dst, uint32_t value) {
+  if (value == 0u) {
+    dst[0] = '0';
+    return 1;
+  }
+  char reversed[10];
+  size_t digits = 0;
+  while (value > 0u && digits < sizeof(reversed)) {
+    reversed[digits++] = (char)('0' + (char)(value % 10u));
+    value /= 10u;
+  }
+  for (size_t i = 0; i < digits; i++) {
+    dst[i] = reversed[digits - 1u - i];
+  }
+  return digits;
+}
+
+static size_t write_two_digits(char *dst, uint32_t value) {
+  dst[0] = (char)('0' + (char)((value / 10u) % 10u));
+  dst[1] = (char)('0' + (char)(value % 10u));
+  return 2;
+}
+
+void protocol_format_time(uint32_t seconds, char *out, size_t out_size) {
+  if (out == NULL || out_size == 0) {
+    return;
+  }
+  if (seconds == PROTOCOL_TIME_UNKNOWN) {
+    (void)protocol_copy_utf8(out, out_size, k_time_unknown);
+    return;
+  }
+
+  /* Worst case is UINT32_MAX - 1: "1193046:02:02" — 13 bytes plus the NUL. */
+  char buffer[20];
+  const uint32_t hours = seconds / 3600u;
+  const uint32_t minutes = (seconds / 60u) % 60u;
+  const uint32_t secs = seconds % 60u;
+
+  size_t n = 0;
+  if (hours > 0u) {
+    n += write_decimal(buffer + n, hours);
+    buffer[n++] = ':';
+    n += write_two_digits(buffer + n, minutes);
+  } else {
+    n += write_decimal(buffer + n, minutes);
+  }
+  buffer[n++] = ':';
+  n += write_two_digits(buffer + n, secs);
+  buffer[n] = '\0';
+
+  (void)protocol_copy_utf8(out, out_size, buffer);
 }
 
 bool protocol_is_known_playback_state(uint8_t value) {

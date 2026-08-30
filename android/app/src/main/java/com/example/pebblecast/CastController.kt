@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.annotation.MainThread
 import com.example.pebblecast.protocol.CastCommands
 import com.example.pebblecast.protocol.CastSnapshot
+import com.example.pebblecast.protocol.Clamp
 import com.example.pebblecast.protocol.PlaybackState
 import com.example.pebblecast.protocol.PlayerStateMapper
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
+import com.google.android.gms.cast.MediaSeekOptions
 import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
@@ -101,6 +103,52 @@ class CastController(private val context: Context) : CastCommands {
         // `isMute(): boolean throws IllegalStateException` / `setMute(boolean) throws
         // IOException, IllegalStateException` — again both inside the runCatching.
         active.isMute = !active.isMute
+    }
+
+    /**
+     * Relative seek — protocol.md §3 and §11.
+     *
+     * The router clamps the *delta* to +/-300 s and stops there, because only this side can see
+     * the duration. The two rules that need it both live here:
+     *
+     *  * `duration == 0` is live or unknown-length media and cannot be seeked at all. It fails
+     *    with a short reason, which `CommandRouter` turns into ERROR_COMMAND_FAILED and puts on
+     *    the watch verbatim (StatusCodec truncates to ERROR_TEXT's 48-byte budget), so the text
+     *    is written to read on a watch face, not in a log.
+     *  * An overshoot **saturates** rather than failing: holding Up near the end of a clip parks
+     *    at the end instead of erroring, which is what protocol.md §3 asks for.
+     */
+    @MainThread
+    override fun seek(deltaSeconds: Int): Result<Unit> = runCatching {
+        val media = client ?: error("No controllable Cast media session")
+
+        // Same source as snapshot()'s durationSeconds on purpose: the watch clamps its UI against
+        // the duration it was told, so seeking must clamp against exactly that number. A live
+        // stream reports MediaInfo.UNKNOWN_DURATION (negative), which is why this is `<= 0` and
+        // not `== 0`. `RemoteMediaClient.getStreamDuration()` also exists (javap, 21.2.0) but is
+        // the *MediaStatus* view and can disagree with the value already sent to the watch.
+        val durationMs = media.mediaInfo?.streamDuration ?: 0L
+
+        // The arithmetic - saturate into [0, duration], refuse live media - lives in
+        // Clamp.seekTargetMs so it is unit-tested (protocol.md §10). Null means unseekable.
+        val targetMs = Clamp.seekTargetMs(media.approximateStreamPosition, durationMs, deltaSeconds)
+            ?: error("Live media cannot be seeked")
+
+        // `seek(long)` is DEPRECATED in 21.2.0; `seek(MediaSeekOptions)` is the replacement and
+        // is present in the resolved AAR (javap: both overloads plus seek(long, int) and
+        // seek(long, int, JSONObject)). RESUME_STATE_UNCHANGED keeps a paused clip paused and a
+        // playing one playing — the watch asked to move the position, not to change the
+        // transport state.
+        //
+        // Like play()/pause(), the returned PendingResult is deliberately not awaited: this
+        // reports acceptance, and the truth comes back through RemoteMediaClient.Callback ->
+        // CastSessionObserver -> a fresh STATUS (see the class KDoc).
+        media.seek(
+            MediaSeekOptions.Builder()
+                .setPosition(targetMs)
+                .setResumeState(MediaSeekOptions.RESUME_STATE_UNCHANGED)
+                .build()
+        )
     }
 
     /**
