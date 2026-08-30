@@ -12,17 +12,23 @@
     <string name="action_load">Load on receiver</string>
 
     <!--
-      Google's long-standing public Cast sample clip. VERIFY that it still resolves before
-      relying on it for a first end-to-end test (README_ARCH.md §11) — an unreachable URL
-      fails at the receiver and looks exactly like a broken Cast setup.
+      Test clip for a first end-to-end run (README_ARCH.md §11). Requirements, all checked:
+      HTTPS, Content-Type video/mp4, and range requests answered with 206 so the receiver can
+      seek. Long enough (~10 min) to actually exercise pause and volume.
+
+      Google's old gtv-videos-bucket sample that README_ARCH.md era docs used now returns
+      403 — verify any replacement still resolves before blaming your Cast setup, because an
+      unreachable URL fails at the receiver and looks exactly like broken discovery.
+
       The URL must be reachable by the CHROMECAST, not just by the phone: a LAN-only host,
       localhost, or an authenticated endpoint will not work.
     -->
-    <string name="default_media_url" translatable="false">https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4</string>
+    <string name="default_media_url" translatable="false">https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4</string>
     <string name="default_title">Test clip</string>
 
     <string name="status_idle">No media requested yet.</string>
     <string name="status_load_requested">Load requested — waiting for the receiver.</string>
     <string name="status_load_failed">Load failed.</string>
+    <string name="error_cast_unavailable">Google Play services is unavailable, so casting is disabled on this device.</string>
     <string name="error_https_required">Use an https:// URL the Chromecast itself can reach.</string>
 </resources>

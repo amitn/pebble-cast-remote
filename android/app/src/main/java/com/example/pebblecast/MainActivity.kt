@@ -11,6 +11,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 
 /**
  * The phone-side UI. It does three things and no more (README_ARCH.md §6.4, §10):
@@ -40,6 +42,15 @@ class MainActivity : AppCompatActivity() {
         CastSessionObserver(applicationContext, controller, publisher, lifecycleScope)
     }
 
+    /**
+     * False when Google Play services is missing or too old. Every Cast entry point is gated
+     * on this: `CastContext.getSharedInstance` throws in that situation (javap confirms
+     * `throws IllegalStateException` in 21.2.0), and so does `CastButtonFactory`. The app
+     * stays usable-but-inert rather than crashing at launch, which is what a Pebble user with
+     * a de-Googled or ancient phone would otherwise hit.
+     */
+    private var castAvailable = false
+
     private lateinit var urlField: EditText
     private lateinit var titleField: EditText
     private lateinit var statusLabel: TextView
@@ -54,28 +65,57 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.load_button).setOnClickListener { onLoadClicked() }
 
-        // Initialise early so discovery and any reconnection are already under way.
-        // KNOWN GAP (not a guess — javap shows
-        // `getSharedInstance(Context) throws IllegalStateException` in 21.2.0): on a device
-        // with Google Play services missing or out of date this throws and crashes the app at
-        // launch. Before shipping, gate it on GoogleApiAvailability and show a real message,
-        // or use the `getSharedInstance(Context, Executor)` overload that returns a Task.
-        @Suppress("DEPRECATION")   // see the note in CastController
-        CastContext.getSharedInstance(this)
+        // Initialise early so discovery and any reconnection are already under way — but
+        // only if Play services can actually support it. `getSharedInstance(Context)` throws
+        // IllegalStateException when Play services is missing or out of date, so calling it
+        // unguarded crashes such a device at launch.
+        castAvailable = initialiseCast()
+        if (!castAvailable) {
+            statusLabel.text = getString(R.string.error_cast_unavailable)
+            findViewById<Button>(R.id.load_button).isEnabled = false
+        }
+    }
+
+    /**
+     * @return true if [CastContext] initialised. Never throws: a phone that cannot cast is a
+     * supported state here, not a crash.
+     */
+    private fun initialiseCast(): Boolean {
+        val availability = GoogleApiAvailability.getInstance()
+        val status = availability.isGooglePlayServicesAvailable(this)
+        if (status != ConnectionResult.SUCCESS) {
+            Log.w(TAG, "Google Play services unavailable (status=$status); Cast disabled")
+            // Offers the user the install/update/enable path when there is one.
+            if (availability.isUserResolvableError(status)) {
+                availability.getErrorDialog(this, status, REQUEST_PLAY_SERVICES)?.show()
+            }
+            return false
+        }
+        return runCatching {
+            @Suppress("DEPRECATION")   // see the note in CastController
+            CastContext.getSharedInstance(this)
+        }.onFailure { error ->
+            Log.w(TAG, "CastContext failed to initialise: ${error.message}")
+        }.isSuccess
     }
 
     override fun onStart() {
         super.onStart()
-        observer.start()
+        if (castAvailable) observer.start()
     }
 
     override fun onStop() {
-        observer.stop()
+        if (castAvailable) observer.stop()
         super.onStop()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.main, menu)
+        // CastButtonFactory reaches into CastContext, so it throws on the same phones.
+        if (!castAvailable) {
+            menu.findItem(R.id.media_route_menu_item)?.isVisible = false
+            return true
+        }
         CastButtonFactory.setUpMediaRouteButton(
             applicationContext,
             menu,
@@ -85,6 +125,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onLoadClicked() {
+        if (!castAvailable) {
+            toast(getString(R.string.error_cast_unavailable))
+            return
+        }
         val url = urlField.text.toString().trim()
         val title = titleField.text.toString().trim().ifEmpty { getString(R.string.default_title) }
 
@@ -119,5 +163,6 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val TAG = "MainActivity"
+        const val REQUEST_PLAY_SERVICES = 9000
     }
 }

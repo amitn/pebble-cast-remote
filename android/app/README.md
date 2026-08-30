@@ -144,14 +144,20 @@ The listener service's override signatures were also matched against the officia
    obvious that it ever cancels the `coroutineScope` it hands out. This module uses that scope
    as instructed and does not cancel a scope it does not own. If a leak shows up in testing,
    raise it upstream.
-3. **`CastContext.getSharedInstance(Context)` throws** when Google Play services is missing or
-   out of date, and it is called unguarded in `MainActivity` — such a device crashes at launch.
-   Gate it on `GoogleApiAvailability`, or move to the `Task`-returning overload, before
-   shipping.
+3. ~~`CastContext.getSharedInstance(Context)` is called unguarded~~ — **fixed.** `MainActivity`
+   now checks `GoogleApiAvailability.isGooglePlayServicesAvailable` first, offers the
+   resolution dialog when the error is user-resolvable, and gates every Cast entry point
+   (`CastButtonFactory`, the observer, the load button) on a `castAvailable` flag. A phone
+   without usable Play services gets an inert app and a message instead of a crash at launch.
+   Untested on such a device.
 4. **`sendDataToPebble` resolves as returning a nullable map** even though the Kotlin signature
    reads non-null; `logOutcomes` treats null as "no per-watch outcome reported".
-5. **The default test clip URL** in `res/values/strings.xml` still resolving. An unreachable
-   URL fails at the receiver and looks exactly like a broken Cast setup.
+5. ~~The default test clip URL still resolving~~ — **was in fact broken, now fixed.** The
+   `commondatastorage.googleapis.com/gtv-videos-bucket` clip that the Cast docs long used
+   returns **403**. Replaced with an archive.org copy of Big Buck Bunny, checked for HTTPS,
+   `Content-Type: video/mp4`, and a `206` response to a range request so the receiver can
+   seek. Re-check it before a first end-to-end run: this is exactly the failure that
+   masquerades as broken Cast discovery.
 ## Must be verified on real hardware
 
 Emulators do not reproduce Bluetooth, background execution, multicast discovery, or real
