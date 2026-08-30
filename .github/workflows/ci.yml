@@ -68,7 +68,7 @@ jobs:
           if-no-files-found: error
 
   protocol:
-    name: Protocol module (113 JVM tests)
+    name: Protocol module (JVM tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
