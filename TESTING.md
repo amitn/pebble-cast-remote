@@ -97,6 +97,7 @@ here; the fourth cannot run on this architecture at all.
 | `watch-build` | **PASS** | Pebble SDK 4.33.1, all 7 platforms. The SDK ships native aarch64 `arm-none-eabi-gcc` and `qemu-pebble`. |
 | `watch-c-tests` | **PASS** — 27 tests, 267 checks, 0 failures | Needs `build-essential`. Compiles `watch/src/c/protocol.c` for the host, which is why that file has no `pebble.h` dependency. |
 | `protocol-jvm` | **PASS** — 113 tests, 0 failures | JDK 17 + the committed `android/protocol/gradlew` (Gradle 8.10.2). No Android SDK needed, by design. |
+| `emulator` | **Cannot run here** — CI only, 7 platforms | Boots real firmware, installs the `.pbw`, screenshots it. Needs pypkjs, which the ARM64 install omits, so `scripts/emulator-smoke` skips itself here rather than reporting a false pass. |
 | `android-apk` | **Cannot run here.** Built in CI instead. | See below. `:app:compileDebugKotlin` *does* succeed locally, so the sources are compiler-checked; only packaging is blocked. |
 
 #### Why the APK cannot be built on ARM64
@@ -119,9 +120,25 @@ So: **package on x86_64, install from here.** `/usr/bin/adb` from Ubuntu's `adb`
 *is* native aarch64, so this machine can `adb install` a CI-built APK onto a real phone and
 run `adb logcat` against it.
 
+#### The emulator suite
+
+`scripts/emulator-smoke <platform>` is the only test here that runs real firmware, and it
+covers what a host build and a JVM unit test structurally cannot: a crash in `init()`, a
+layout that throws, an allocation the watch cannot afford. It proves nothing about Bluetooth
+or Cast — no phone exists in CI.
+
+Two traps, both of which produced a green tick over a broken test on the first attempt:
+
+- pebble-tool's `screenshot` hardcodes `vnc_enabled=False`, so installing with `--vnc` and
+  screenshotting without it address **different emulator instances**. Run it under `xvfb`
+  instead, so both commands share one emulator.
+- "the screen has more than one colour" passes comfortably on the stock watchface. The test
+  captures the screen *before* installing and requires the post-install screen to differ, so
+  an app that never reaches the foreground fails instead of quietly passing.
+
 #### CI
 
-`.github/workflows/ci.yml` runs all four suites on x86_64 runners in three parallel jobs —
+`.github/workflows/ci.yml` runs every suite on x86_64 runners —
 `watch` (build + C tests, uploads the `.pbw`), `protocol` (the 113 JVM tests), and
 `android` (uploads `app-debug.apk`). The Pebble SDK is cached across runs.
 
