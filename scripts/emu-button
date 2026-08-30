@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""emu-button — press a button on a running Pebble emulator.
+
+    scripts/emu-button --qemu localhost:12344 select
+    scripts/emu-button --emulator basalt --hold 700 select     # long press
+    scripts/emu-button --qemu localhost:12344 back
+
+pebble-tool ships emu-tap, emu-accel, emu-battery and emu-compass, but no way to
+press a button from the command line — `pebble emu-control` puts that behind a
+browser page, which is no use in CI. The QemuButton packet it would send is a
+plain bitmask, so this sends it directly.
+
+A press and a release are two packets: set the bit, wait, clear it. That is what
+makes a long press expressible, which the watch needs for mute (long SELECT) and
+seek (long UP/DOWN).
+
+Must run under the interpreter pebble-tool is installed into; `scripts/emulator-smoke`
+resolves that from the `pebble` console script's shebang.
+"""
+import argparse
+import os
+import shutil
+import sys
+import time
+
+
+def _reexec_under_pebble_interpreter():
+    """pebble-tool lives in its own venv, so `python3` here usually cannot import
+    libpebble2. Re-exec under the interpreter the `pebble` console script uses, so
+    this works however it is invoked - including from other scripts."""
+    if os.environ.get("EMU_BUTTON_REEXEC"):
+        return
+    pebble = shutil.which("pebble")
+    if not pebble:
+        return
+    try:
+        with open(pebble) as handle:
+            shebang = handle.readline().strip()
+    except OSError:
+        return
+    if not shebang.startswith("#!"):
+        return
+    interpreter = shebang[2:].strip()
+    if not interpreter or not os.path.exists(interpreter):
+        return
+    if os.path.realpath(interpreter) == os.path.realpath(sys.executable):
+        return
+    os.environ["EMU_BUTTON_REEXEC"] = "1"
+    os.execv(interpreter, [interpreter, os.path.abspath(__file__)] + sys.argv[1:])
+
+
+try:
+    import libpebble2  # noqa: F401
+except ImportError:
+    _reexec_under_pebble_interpreter()
+
+try:
+    from libpebble2.communication import PebbleConnection
+    from libpebble2.communication.transports.qemu import QemuTransport, MessageTargetQemu
+    from libpebble2.communication.transports.qemu.protocol import QemuButton
+except ImportError as exc:  # pragma: no cover - depends on the install
+    sys.exit(f"emu-button: libpebble2 is not importable ({exc}). "
+             f"Run this under pebble-tool's interpreter.")
+
+BUTTONS = {
+    "back": QemuButton.Button.Back,
+    "up": QemuButton.Button.Up,
+    "select": QemuButton.Button.Select,
+    "down": QemuButton.Button.Down,
+}
+
+
+def send(connection, transport, state):
+    """One QemuButton packet. `state` is a bitmask; 0 means every button released."""
+    packet = QemuButton(state=state)
+    try:
+        from pebble_tool.commands.emucontrol import send_data_to_qemu
+        send_data_to_qemu(transport, packet)
+    except ImportError:
+        transport.send_packet(packet, target=MessageTargetQemu())
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Press a button on a Pebble emulator.")
+    parser.add_argument("button", choices=sorted(BUTTONS))
+    parser.add_argument("--qemu", metavar="HOST:PORT",
+                        help="Connect straight to QEMU (no pypkjs).")
+    parser.add_argument("--emulator", metavar="PLATFORM",
+                        help="Use the running managed emulator for PLATFORM.")
+    parser.add_argument("--hold", type=int, default=120, metavar="MS",
+                        help="Milliseconds to hold. >500 registers as a long press.")
+    args = parser.parse_args()
+
+    if args.emulator:
+        from pebble_tool.sdk.emulator import ManagedEmulatorTransport
+        transport = ManagedEmulatorTransport(args.emulator)
+    elif args.qemu:
+        host, _, port = args.qemu.partition(":")
+        transport = QemuTransport(host or "localhost", int(port or 12344))
+    else:
+        parser.error("pass --qemu HOST:PORT or --emulator PLATFORM")
+
+    connection = PebbleConnection(transport)
+    connection.connect()
+    connection.run_async()
+
+    mask = int(BUTTONS[args.button])
+    send(connection, transport, mask)          # press
+    time.sleep(args.hold / 1000.0)
+    send(connection, transport, 0)             # release everything
+
+    # Let the packets drain before the process exits and closes the socket.
+    time.sleep(0.4)
+    print(f"emu-button: {args.button} held {args.hold}ms")
+
+
+if __name__ == "__main__":
+    main()

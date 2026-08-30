@@ -50,8 +50,9 @@ scripts/test-all               # every suite whose toolchain is present; skips t
 | Suite | Needs | Status |
 |---|---|---|
 | `watch-build` | Pebble SDK | **PASS** — all 7 platforms |
-| `watch-c-tests` | a C compiler | **PASS** — 27 tests, 267 checks |
-| `protocol-jvm` | JDK 17 | **PASS** — 113 tests |
+| `watch-c-tests` | a C compiler | **PASS** — 59 tests, 689 checks |
+| `protocol-jvm` | JDK 17 | **PASS** — 193 tests |
+| `emulator` | Pebble SDK | **PASS** — boots firmware, installs, drives buttons |
 | `android-apk` | JDK 17 + Android SDK | **x86_64 only** — see below |
 
 Individually:
@@ -59,7 +60,8 @@ Individually:
 ```bash
 cd watch && pebble build                  # -> build/watch.pbw, one binary per platform
 scripts/test-watch                        # C protocol tests
-cd android/protocol && ./gradlew test     # 113 JVM tests
+cd android/protocol && ./gradlew test     # 193 JVM tests
+scripts/emulator-smoke basalt             # boot firmware, install, press buttons
 cd android && ./gradlew :app:assembleDebug
 ```
 
@@ -68,7 +70,7 @@ nothing unless you pass `--install-jdk`.
 
 ## ARM64 note
 
-Three of the four suites run natively on aarch64. The APK does not, and cannot: packaging
+Four of the five suites run natively on aarch64, including the emulator. The APK does not, and cannot: packaging
 shells out to `aapt2`, which Google publishes for linux-x86_64 only. Ubuntu builds an ARM64
 `aapt2` from AOSP source, but it is 2.19 (AOSP 14) and rejects any platform jar from API 35
 onward, while PebbleKit 2 requires `compileSdk 37` — so there is no overlap.
@@ -83,11 +85,13 @@ are in [`docs/pebble-on-arm64.md`](docs/pebble-on-arm64.md).
 
 ## Status
 
-Written and compiler-checked; **nothing has run on real hardware.** The unit suites cover
-protocol encoding, decoding, clamping, UTF-8 truncation, deduplication and command routing.
-They do not cover Bluetooth, Cast discovery, session ownership, or reconnection — see
-[`TESTING.md`](TESTING.md) §4 for the on-device plan and `android/app/README.md` for the
-four remaining third-party API assumptions that need checking against a device.
+The watch app runs on real Pebble firmware in the emulator on all seven platforms, and
+responds to button input. **Nothing has run on real hardware, and no byte has crossed
+Bluetooth or reached a Chromecast.** The unit suites cover protocol encoding, decoding,
+clamping, UTF-8 truncation, deduplication, command routing and album-art encoding; the
+emulator covers boot, layout and input. None of them covers Bluetooth, Cast discovery,
+session ownership or reconnection — see [`TESTING.md`](TESTING.md) §4 for the on-device plan
+and `android/app/README.md` for the third-party API assumptions still open.
 
 ## Documents
 

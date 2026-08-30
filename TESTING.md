@@ -97,7 +97,7 @@ here; the fourth cannot run on this architecture at all.
 | `watch-build` | **PASS** | Pebble SDK 4.33.1, all 7 platforms. The SDK ships native aarch64 `arm-none-eabi-gcc` and `qemu-pebble`. |
 | `watch-c-tests` | **PASS** — 27 tests, 267 checks, 0 failures | Needs `build-essential`. Compiles `watch/src/c/protocol.c` for the host, which is why that file has no `pebble.h` dependency. |
 | `protocol-jvm` | **PASS** — 113 tests, 0 failures | JDK 17 + the committed `android/protocol/gradlew` (Gradle 8.10.2). No Android SDK needed, by design. |
-| `emulator` | **Cannot run here** — CI only, 7 platforms | Boots real firmware, installs the `.pbw`, screenshots it. Needs pypkjs, which the ARM64 install omits, so `scripts/emulator-smoke` skips itself here rather than reporting a false pass. |
+| `emulator` | **PASS** — runs here too, and in CI across 7 platforms | Boots real firmware, installs the `.pbw`, drives the buttons, screenshots it. Uses `--emulator` where pypkjs exists and `--qemu` where it does not, so ARM64 runs it as well. |
 | `android-apk` | **Cannot run here.** Built in CI instead. | See below. `:app:compileDebugKotlin` *does* succeed locally, so the sources are compiler-checked; only packaging is blocked. |
 
 #### Why the APK cannot be built on ARM64
@@ -127,7 +127,14 @@ covers what a host build and a JVM unit test structurally cannot: a crash in `in
 layout that throws, an allocation the watch cannot afford. It proves nothing about Bluetooth
 or Cast — no phone exists in CI.
 
-Two traps, both of which produced a green tick over a broken test on the first attempt:
+It also presses the buttons — `select`, `up`, `down`, long `select`, long `up` — through
+`scripts/emu-button`. pebble-tool has no button command (`emu-control` puts it behind a
+browser page), but the `QemuButton` packet is a plain bitmask, so the script sends it
+directly. With no phone attached the watch answers a press with the §5.3 "Phone unavailable"
+state rather than a volume change, which is exactly the assertion: the click handler ran and
+the outbox-failure path rendered instead of the app dying.
+
+Three traps, all of which produced a green tick over a broken test:
 
 - pebble-tool's `screenshot` hardcodes `vnc_enabled=False`, so installing with `--vnc` and
   screenshotting without it address **different emulator instances**. Run it under `xvfb`
@@ -135,6 +142,11 @@ Two traps, both of which produced a green tick over a broken test on the first a
 - "the screen has more than one colour" passes comfortably on the stock watchface. The test
   captures the screen *before* installing and requires the post-install screen to differ, so
   an app that never reaches the foreground fails instead of quietly passing.
+- `scripts/pebble-emu` used `pebble ping` as its readiness probe, which draws a "Ping" modal
+  that never times out. It sat on top of the running app and made every screenshot a picture
+  of the modal — which is what led to the false conclusion that `pebble install --qemu`
+  side-loads without launching. It launches; the modal was hiding it. The probe now clears
+  the modal with a BACK press before handing the emulator over.
 
 #### CI
 

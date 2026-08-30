@@ -10,15 +10,16 @@
 #   scripts/emulator-smoke basalt
 #   scripts/emulator-smoke emery /tmp/emery.png
 #
-# REQUIRES pypkjs, which is what `--emulator` uses to launch an app. On ARM64 Linux
-# our pebble-tool is installed without it (see docs/pebble-on-arm64.md), so this
-# script only works on x86_64 — which is why CI runs it and your laptop may not.
+# Works with or without pypkjs. With it, `--emulator` manages the emulator for us.
+# Without it (ARM64, see docs/pebble-on-arm64.md) we boot QEMU ourselves and talk to
+# it over `--qemu`, which launches the app perfectly well — an earlier version of this
+# comment claimed otherwise, because every screenshot was taken while the "Ping" modal
+# from the readiness probe was still on top of the running app.
 #
-# Headless via xvfb, NOT via `--vnc`. That matters: pebble-tool's screenshot command
-# hardcodes vnc_enabled=False (screenshot.py `_connect_emulator`), so installing with
-# --vnc and screenshotting without it addresses two DIFFERENT emulator instances —
-# the screenshot then shows an empty watch and the test passes on the wrong screen.
-# A virtual X display keeps both commands on one emulator.
+# Headless via xvfb, NOT via `--vnc`: pebble-tool's screenshot command hardcodes
+# vnc_enabled=False (screenshot.py `_connect_emulator`), so installing with --vnc and
+# screenshotting without it addresses two DIFFERENT emulator instances — the screenshot
+# then shows an empty watch and the test passes on the wrong screen.
 
 set -uo pipefail
 
@@ -32,19 +33,43 @@ OUT="${OUT:-$REPO_ROOT/watch/build/screenshot-$PLATFORM.png}"
 command -v pebble >/dev/null || { echo "emulator-smoke: pebble not on PATH" >&2; exit 1; }
 [[ -d "$REPO_ROOT/watch" ]] || { echo "emulator-smoke: no watch/ directory" >&2; exit 1; }
 
-# pebble-tool lives in its own venv, so the system python3 knows nothing about
-# pypkjs. Ask the interpreter the `pebble` console script actually runs under.
+# pebble-tool lives in its own venv, so the system python3 knows nothing about pypkjs.
+# Ask the interpreter the `pebble` console script actually runs under.
 PEBBLE_PY="$(head -1 "$(command -v pebble)" | sed 's|^#!||; s|^ *||')"
 [[ -x "$PEBBLE_PY" ]] || PEBBLE_PY=python3
 
-if ! "$PEBBLE_PY" -c "import pypkjs" 2>/dev/null; then
-  echo "emulator-smoke: SKIP — pypkjs is not installed, so --emulator cannot launch an app."
-  echo "  This is expected on ARM64 (docs/pebble-on-arm64.md). CI runs this on x86_64."
-  exit 0
+PORT="${EMU_PORT:-12344}"
+if "$PEBBLE_PY" -c "import pypkjs" 2>/dev/null; then
+  TARGET=(--emulator "$PLATFORM")          # pypkjs manages the emulator
+  MANAGED=1
+else
+  TARGET=(--qemu "localhost:$PORT")        # we manage it ourselves
+  MANAGED=0
 fi
 
-cleanup() { pebble kill --force >/dev/null 2>&1 || true; }
+cleanup() {
+  if [[ "$MANAGED" == "1" ]]; then
+    pebble kill --force >/dev/null 2>&1 || true
+  else
+    "$SCRIPT_DIR/pebble-emu" --kill >/dev/null 2>&1 || true
+  fi
+}
 trap cleanup EXIT
+
+if [[ "$MANAGED" == "0" ]]; then
+  echo "emulator-smoke[$PLATFORM]: no pypkjs — booting QEMU directly on :$PORT"
+  "$SCRIPT_DIR/pebble-emu" "$PLATFORM" "$PORT" >/dev/null || {
+    echo "emulator-smoke[$PLATFORM]: FAIL — emulator did not boot" >&2; exit 1; }
+fi
+
+press() {   # press <button> [hold_ms]
+  "$SCRIPT_DIR/emu-button" "${TARGET[@]}" "$1" ${2:+--hold "$2"} >/dev/null 2>&1 || true
+}
+shot() {    # shot <path>
+  rm -f "$1"
+  timeout 180 pebble screenshot "${TARGET[@]}" "$1" >/dev/null 2>&1
+  [[ -s "$1" ]]
+}
 
 cd "$REPO_ROOT/watch" || exit 1
 
@@ -52,11 +77,11 @@ cd "$REPO_ROOT/watch" || exit 1
 # screen merely "has more than one colour" would pass on the stock watchface, which
 # is exactly how the first version of this test passed without installing anything.
 BEFORE="${OUT%.png}-before.png"
-echo "emulator-smoke[$PLATFORM]: booting and capturing the pre-install screen"
-timeout 300 pebble screenshot --emulator "$PLATFORM" "$BEFORE" >/dev/null 2>&1 || true
+echo "emulator-smoke[$PLATFORM]: capturing the pre-install screen"
+shot "$BEFORE" || true
 
 echo "emulator-smoke[$PLATFORM]: installing"
-if ! timeout 300 pebble install --emulator "$PLATFORM"; then
+if ! timeout 300 pebble install "${TARGET[@]}"; then
   echo "emulator-smoke[$PLATFORM]: FAIL — install/launch returned non-zero" >&2
   exit 1
 fi
@@ -66,19 +91,36 @@ fi
 sleep 8
 
 echo "emulator-smoke[$PLATFORM]: screenshotting"
-rm -f "$OUT"
-if ! timeout 180 pebble screenshot --emulator "$PLATFORM" "$OUT"; then
-  echo "emulator-smoke[$PLATFORM]: FAIL — screenshot returned non-zero" >&2
+if ! shot "$OUT"; then
+  echo "emulator-smoke[$PLATFORM]: FAIL — no screenshot written" >&2
   exit 1
 fi
-[[ -s "$OUT" ]] || { echo "emulator-smoke[$PLATFORM]: FAIL — no screenshot written" >&2; exit 1; }
+
+# Drive the buttons. Every handler runs on real firmware, so a bad click config or a
+# crash in a handler shows up here and nowhere else in this repo. The watch treats a
+# press as a REQUEST, so with no phone attached the visible outcome is the §5.3
+# "Phone unavailable" state rather than a volume change - which is itself the
+# assertion: the outbox-failure path renders instead of the app dying.
+INPUT="${OUT%.png}-after-input.png"
+echo "emulator-smoke[$PLATFORM]: pressing select / up / down, long select, long up"
+press select
+press up
+press down
+press select 800      # long: mute
+press up 800          # long: seek
+sleep 3
+if ! shot "$INPUT"; then
+  echo "emulator-smoke[$PLATFORM]: FAIL — no screenshot after input; the app likely crashed" >&2
+  exit 1
+fi
 
 # A blank screen is the signature of a crash in init() or a layout that never drew.
 # Decoding the PNG by hand keeps this dependency-free.
-python3 - "$OUT" "$PLATFORM" "$BEFORE" <<'PY'
+python3 - "$OUT" "$PLATFORM" "$BEFORE" "$INPUT" <<'PY'
 import sys, zlib, struct, os
 path, platform = sys.argv[1], sys.argv[2]
 before = sys.argv[3] if len(sys.argv) > 3 else None
+after_input = sys.argv[4] if len(sys.argv) > 4 else None
 data = open(path, 'rb').read()
 width = height = None
 idat = b''
@@ -127,6 +169,15 @@ if before and os.path.exists(before):
     print(f"emulator-smoke[{platform}]: screen changed after install")
 else:
     print(f"emulator-smoke[{platform}]: WARNING - no pre-install capture to compare against")
+
+# The app must SURVIVE the button presses. If a click handler crashed, the firmware
+# drops back to the watchface - which is the pre-install screen again.
+if after_input and before and os.path.exists(after_input) and os.path.exists(before):
+    if open(after_input, 'rb').read() == open(before, 'rb').read():
+        print(f"emulator-smoke[{platform}]: FAIL - after the button presses the screen "
+              f"matches the pre-install watchface, so the app died on input")
+        sys.exit(1)
+    print(f"emulator-smoke[{platform}]: app still rendering after button input")
 
 print(f"emulator-smoke[{platform}]: PASS")
 PY

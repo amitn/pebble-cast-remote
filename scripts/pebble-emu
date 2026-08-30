@@ -17,6 +17,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 PLATFORM="${1:-basalt}"
 PORT="${2:-12344}"
 SERIAL_PORT="$((PORT + 1))"
@@ -84,6 +86,10 @@ for _ in $(seq 1 40); do
     exit 1
   fi
   if pebble ping --qemu "localhost:$PORT" >/dev/null 2>&1; then
+    # `pebble ping` is the readiness signal, but it draws a "Ping" modal that does
+    # NOT time out - it sits on top of whatever you install next and makes every
+    # screenshot a picture of the modal. Clear it before handing the emulator over.
+    "$SCRIPT_DIR/emu-button" --qemu "localhost:$PORT" back >/dev/null 2>&1 || true
     echo "$PLATFORM emulator up on localhost:$PORT (log: $LOG)"
     echo "  pebble install --qemu localhost:$PORT"
     exit 0
