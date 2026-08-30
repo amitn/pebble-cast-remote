@@ -30,6 +30,41 @@ interface CastCommands {
 }
 
 /**
+ * A `CMD_GET_ART` the router decoded and validated but deliberately did not act on
+ * (protocol.md §12.1).
+ *
+ * Fetching the image needs the Cast SDK's media metadata and an HTTP client, both of which live
+ * in the app module, so the router surfaces the request instead of serving it: it answers the
+ * watch with a STATUS (§6.4 — every reply is a complete snapshot) and hands the caller this,
+ * which is everything the encoder needs. The app then loads the artwork for [token], calls
+ * [ArtCodec.encode] with [maxEdge] and [format], and sends [ArtCodec.chunk]'s messages — or
+ * sends nothing at all, because artwork is decorative and a failed transfer is never an error
+ * the user sees (§12.3).
+ *
+ * [maxEdge] is already clamped to `1..`[Protocol.ART_MAX_EDGE] (§12.3) and [format] is already
+ * known to be one this revision defines, so the app module has no protocol decisions left.
+ * [requestId] is the request the chunks correlate with.
+ */
+data class ArtRequest(
+    val requestId: Long,
+    val token: Long,
+    val maxEdge: Int,
+    val format: Int,
+)
+
+/**
+ * One reply: the fields to send now, and — for `CMD_GET_ART` — the art transfer the caller
+ * should start afterwards.
+ *
+ * [fields] is always a complete STATUS (§6.4). [artRequest] is null for every message except a
+ * well-formed `CMD_GET_ART`.
+ */
+data class RouterReply(
+    val fields: Map<Int, Any>,
+    val artRequest: ArtRequest? = null,
+)
+
+/**
  * Pure. Decides what a watch message means and what to send back (protocol.md §11).
  *
  * [handle] never throws: a malformed dictionary, a version mismatch, an unknown command and a
@@ -44,8 +79,18 @@ class CommandRouter(
     private val deduplicator: RequestDeduplicator = RequestDeduplicator(),
 ) {
 
-    /** The phone → watch fields to send in reply to one watch message. */
-    fun handle(fields: Map<Int, Any?>): Map<Int, Any> =
+    /**
+     * The phone → watch fields to send in reply to one watch message.
+     *
+     * The original §11 contract, unchanged. A caller that supports album art uses
+     * [handleMessage] instead, which returns the same fields plus the [ArtRequest] a
+     * `CMD_GET_ART` produced; through this entry point an art request is answered with a STATUS
+     * and no transfer is started.
+     */
+    fun handle(fields: Map<Int, Any?>): Map<Int, Any> = handleMessage(fields).fields
+
+    /** [handle], plus whatever the message asks the caller to do next (§12.1). */
+    fun handleMessage(fields: Map<Int, Any?>): RouterReply =
         when (val decoded = CommandCodec.decode(fields)) {
             // §11.1 — an unreadable message still gets an answer, correlated with its request
             // ID if that much survived.
@@ -58,7 +103,7 @@ class CommandRouter(
             is DecodeResult.Ok -> route(decoded.message)
         }
 
-    private fun route(message: CommandMessage): Map<Int, Any> {
+    private fun route(message: CommandMessage): RouterReply {
         // §11.2 — terminal for the command, not for the link: still a full STATUS.
         if (message.version != Protocol.VERSION) {
             return errorReply(
@@ -71,6 +116,14 @@ class CommandRouter(
         // §11.3 — GET_STATUS is idempotent: no dedup, no side effect, no error.
         if (message.command == Protocol.CMD_GET_STATUS) {
             return statusReply(message.requestId)
+        }
+
+        // §12.3 — GET_ART is idempotent too and is NOT duplicate-suppressed: a transfer that died
+        // half way through is retried with the same request ID, and suppressing that would leave
+        // the watch waiting forever for chunks that never come. It is handled before the
+        // deduplicator for exactly that reason, and it never reaches markApplied.
+        if (message.command == Protocol.CMD_GET_ART) {
+            return artReply(message)
         }
 
         // §11.4 / §6.2 — a retried state-changing command is answered with the current state and
@@ -114,17 +167,46 @@ class CommandRouter(
         )
     }
 
+    /**
+     * §12.1 step 3–4. The reply is a STATUS — the watch's state is never left stale by an art
+     * request — and the transfer itself is handed back to the caller as an [ArtRequest].
+     *
+     * The one decision made here is the format: the phone renders whatever the watch asked for
+     * (§12.2), but a format this revision does not define is nothing it can render, so it is
+     * answered [Protocol.ERROR_UNSUPPORTED] like any other unknown code (§3) and no transfer is
+     * started. The requested edge, by contrast, is clamped rather than refused (§12.3).
+     */
+    private fun artReply(message: CommandMessage): RouterReply {
+        if (message.artFormat != Protocol.ART_FORMAT_COLOR_8BIT &&
+            message.artFormat != Protocol.ART_FORMAT_BW_1BIT
+        ) {
+            return errorReply(Protocol.ERROR_UNSUPPORTED, TEXT_ART_FORMAT, message.requestId)
+        }
+
+        return RouterReply(
+            fields = StatusCodec.encode(bestEffortSnapshot(), message.requestId),
+            artRequest = ArtRequest(
+                requestId = message.requestId,
+                token = message.artToken,
+                maxEdge = ArtCodec.clampEdge(message.argument),
+                format = message.artFormat,
+            ),
+        )
+    }
+
     /** A complete STATUS for the current state (§6.4). */
-    private fun statusReply(requestId: Long): Map<Int, Any> =
-        StatusCodec.encode(bestEffortSnapshot(), requestId)
+    private fun statusReply(requestId: Long): RouterReply =
+        RouterReply(StatusCodec.encode(bestEffortSnapshot(), requestId))
 
     /**
      * §11.1 / §11.6 — the error fields overlaid on a complete snapshot, so the reply carries
      * every phone → watch key and the watch is never left without a way back.
      */
-    private fun errorReply(errorCode: Int, errorText: String, requestId: Long): Map<Int, Any> =
-        StatusCodec.encode(bestEffortSnapshot(), requestId) +
-            StatusCodec.encodeError(errorCode, errorText, requestId)
+    private fun errorReply(errorCode: Int, errorText: String, requestId: Long): RouterReply =
+        RouterReply(
+            StatusCodec.encode(bestEffortSnapshot(), requestId) +
+                StatusCodec.encodeError(errorCode, errorText, requestId)
+        )
 
     /**
      * `snapshot()` reaches into the Cast SDK and may throw. [handle] must not, so a throw
@@ -142,6 +224,7 @@ class CommandRouter(
         const val TEXT_VERSION_MISMATCH = "Update phone/watch app"
         const val TEXT_UNSUPPORTED = "Unsupported command"
         const val TEXT_COMMAND_FAILED = "Command failed"
+        const val TEXT_ART_FORMAT = "Unsupported art format"
 
         val UNREADABLE_SNAPSHOT = CastSnapshot(
             connected = false,

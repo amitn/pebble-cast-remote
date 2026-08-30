@@ -203,8 +203,90 @@ class CastController(private val context: Context) : CastCommands {
                 .coerceAtLeast(0L),
             // 0 = unknown or live (protocol.md §1). A live stream reports a non-positive or
             // sentinel duration, and dividing it down to 0 is exactly the right answer.
-            durationSeconds = ((info?.streamDuration ?: 0L) / 1000L).coerceAtLeast(0L)
+            durationSeconds = ((info?.streamDuration ?: 0L) / 1000L).coerceAtLeast(0L),
+            // protocol.md §12.1. Derived from the artwork URL and from nothing else, so it is
+            // identical across a pause, a volume nudge and a position tick — see [artToken].
+            artToken = artToken()
         )
+    }
+
+    // ---------------------------------------------------------------- album art (§12)
+
+    /**
+     * The `ART_TOKEN` for the artwork of the current media: a stable non-zero id, or `0` when
+     * there is none (protocol.md §12.1).
+     *
+     * **Stability is the whole contract.** The watch re-fetches an image exactly when this
+     * number changes (§12.1 step 2), so a token that wobbled with the playback state or the
+     * position would put a fresh multi-message transfer on a Bluetooth link every few seconds.
+     * It is therefore a pure function of the artwork URL — the same string that [artworkUrl]
+     * would return — and touches no other part of the Cast state. Same image, same token; new
+     * image, new token.
+     *
+     * Never throws: it is read from inside [snapshot], which protocol.md §6.4 requires to be
+     * producible in every state.
+     */
+    @MainThread
+    fun artToken(): Long = runCatching { tokenFor(artworkUrl()) }.getOrDefault(0L)
+
+    /**
+     * The URL of the artwork this app would send, or null when there is none it will use.
+     *
+     * **Never log the return value.** README_ARCH.md §13 forbids putting signed media URLs in
+     * logs, and an artwork URL is the same kind of string: CDN-hosted cover art routinely
+     * carries a signature or an account identifier in its query.
+     *
+     * ## Which image
+     * `MediaMetadata.getImages(): List<WebImage>` (javap, play-services-cast 21.2.0 — the list
+     * is on `MediaMetadata`, and `WebImage.getUrl(): Uri` / `getWidth()` / `getHeight()` are the
+     * accessors) is ordered by the sender that loaded the media, smallest first by Cast
+     * convention. The first entry is taken, deterministically: the watch renders at most 64
+     * pixels on its longest edge (`ART_MAX_EDGE`), so the smallest offered image is both the
+     * cheapest to fetch and entirely sufficient, and "always the first" is what keeps
+     * [artToken] stable for a given track.
+     *
+     * ## Non-HTTPS artwork is treated as no artwork
+     * [ArtFetcher] refuses to fetch anything but HTTPS, so returning a token for an `http://`
+     * image would advertise artwork that can never arrive and cost the watch two doomed
+     * `CMD_GET_ART` retries (§12.3). Failing closed here instead means the watch is told `0` and
+     * asks for nothing.
+     */
+    @MainThread
+    fun artworkUrl(): String? {
+        // VERIFY: which images a receiver offers, and in what order, is the sender's choice, not
+        // something the Cast SDK guarantees. Taking the first is deterministic (which is what
+        // keeps artToken stable) and matches the smallest-first convention, but a receiver that
+        // reorders them BETWEEN metadata updates for one track would churn the token. Needs a
+        // real receiver; see app/README.md open item 12. WebImage.getWidth()/getHeight() exist
+        // (javap) if picking by size ever turns out to be necessary — they are often 0.
+        val images = session?.remoteMediaClient?.mediaInfo?.metadata?.images ?: return null
+        val uri = images.firstOrNull()?.url ?: return null
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return null
+        return uri.toString().takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * A `uint32` art token for [url] — FNV-1a, 32-bit, never zero.
+     *
+     * A hash, not a counter: it has to be identical for the same image every time it is
+     * computed, including after the process is restarted and across the several snapshots a
+     * single track produces, and a counter would change on every read. FNV-1a is used rather
+     * than `String.hashCode` because the JVM's is a weak 31× polynomial that collides readily on
+     * strings sharing a long prefix — which is exactly what two cover-art URLs from one CDN
+     * look like. A collision here is not a crash: it would show the watch the previous image, so
+     * a good avalanche is worth the four lines.
+     *
+     * `0` is reserved for "no artwork" (§12.1), so a hash that lands on zero is nudged to 1.
+     * The value is masked to 32 bits because `ART_TOKEN` is a `uint32` key; `StatusCodec` clamps
+     * again on the way out.
+     */
+    private fun tokenFor(url: String?): Long {
+        if (url.isNullOrEmpty()) return 0L
+        var hash = FNV_OFFSET_BASIS
+        for (byte in url.toByteArray(Charsets.UTF_8)) {
+            hash = (hash xor (byte.toLong() and 0xFF)) * FNV_PRIME and UINT32_MASK
+        }
+        return if (hash == 0L) 1L else hash
     }
 
     /**
@@ -239,5 +321,12 @@ class CastController(private val context: Context) : CastCommands {
         // Acceptance, not confirmation: the receiver may still reject the URL, the MIME type
         // or the DRM, and that surfaces through the media callbacks.
         media.load(MediaLoadRequestData.Builder().setMediaInfo(mediaInfo).build())
+    }
+
+    private companion object {
+        /** Standard 32-bit FNV-1a parameters. */
+        const val FNV_OFFSET_BASIS = 2_166_136_261L
+        const val FNV_PRIME = 16_777_619L
+        const val UINT32_MASK = 0xFFFF_FFFFL
     }
 }

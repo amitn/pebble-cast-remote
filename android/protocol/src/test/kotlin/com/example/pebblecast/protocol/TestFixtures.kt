@@ -23,6 +23,22 @@ internal val COMPLETE_STATUS_KEYS: Set<Int> = setOf(
     Protocol.KEY_DEVICE_NAME,
     Protocol.KEY_ERROR_CODE,
     Protocol.KEY_ERROR_TEXT,
+    // §12.1 - every STATUS carries the artwork token, 0 when there is none.
+    Protocol.KEY_ART_TOKEN,
+)
+
+/** Every key an ART_CHUNK carries (protocol.md §12.1), plus the three every message carries. */
+internal val ART_CHUNK_KEYS: Set<Int> = setOf(
+    Protocol.KEY_PROTOCOL_VERSION,
+    Protocol.KEY_MESSAGE_TYPE,
+    Protocol.KEY_REQUEST_ID,
+    Protocol.KEY_ART_TOKEN,
+    Protocol.KEY_ART_TOTAL_BYTES,
+    Protocol.KEY_ART_OFFSET,
+    Protocol.KEY_ART_WIDTH,
+    Protocol.KEY_ART_HEIGHT,
+    Protocol.KEY_ART_FORMAT,
+    Protocol.KEY_ART_DATA,
 )
 
 /** A plausible mid-playback snapshot; override just the field a test cares about. */
@@ -37,6 +53,7 @@ internal fun sampleSnapshot(
     durationSeconds: Long = 596L,
     errorCode: Int = Protocol.ERROR_NONE,
     errorText: String = "",
+    artToken: Long = 0L,
 ): CastSnapshot = CastSnapshot(
     connected = connected,
     deviceName = deviceName,
@@ -48,6 +65,7 @@ internal fun sampleSnapshot(
     durationSeconds = durationSeconds,
     errorCode = errorCode,
     errorText = errorText,
+    artToken = artToken,
 )
 
 /** A well-formed watch → phone COMMAND dictionary. */
@@ -64,6 +82,42 @@ internal fun commandFields(
     put(Protocol.KEY_COMMAND, command)
     if (argument != null) put(Protocol.KEY_ARGUMENT, argument)
 }
+
+/** A well-formed CMD_GET_ART dictionary (protocol.md §12.1). */
+internal fun artCommandFields(
+    maxEdge: Int? = 64,
+    format: Int? = Protocol.ART_FORMAT_COLOR_8BIT,
+    token: Long? = 7L,
+    requestId: Int = 1,
+    version: Int = Protocol.VERSION,
+): Map<Int, Any?> = buildMap {
+    put(Protocol.KEY_PROTOCOL_VERSION, version)
+    put(Protocol.KEY_MESSAGE_TYPE, Protocol.MSG_COMMAND)
+    put(Protocol.KEY_REQUEST_ID, requestId)
+    put(Protocol.KEY_COMMAND, Protocol.CMD_GET_ART)
+    if (maxEdge != null) put(Protocol.KEY_ARGUMENT, maxEdge)
+    if (format != null) put(Protocol.KEY_ART_FORMAT, format)
+    if (token != null) put(Protocol.KEY_ART_TOKEN, token)
+}
+
+/**
+ * A pixel source built from a function of (x, y), so a test states the image it means rather
+ * than a bitmap fixture. Colours are `0xAARRGGBB`, like `Bitmap.getPixel`.
+ */
+internal class TestArtSource(
+    override val width: Int,
+    override val height: Int,
+    private val pixel: (Int, Int) -> Int,
+) : ArtSource {
+    override fun argb(x: Int, y: Int): Int {
+        require(x in 0 until width && y in 0 until height) { "out of bounds pixel ($x, $y)" }
+        return pixel(x, y)
+    }
+}
+
+/** A source of one flat colour, given as `0xRRGGBB`. */
+internal fun solidArt(width: Int, height: Int, rgb: Int): TestArtSource =
+    TestArtSource(width, height) { _, _ -> 0xFF000000.toInt() or rgb }
 
 /** UTF-8 byte length, which is the only length this protocol ever budgets in. */
 internal fun String.utf8Size(): Int = toByteArray(Charsets.UTF_8).size

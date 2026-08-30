@@ -1,6 +1,7 @@
 package com.example.pebblecast.protocol
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -484,6 +485,130 @@ class CommandRouterTest {
             0,
             injectedCast.volumeCalls,
             "the router must consult the deduplicator it was given",
+        )
+    }
+
+    // ---- §12 album art ------------------------------------------------------------------
+
+    private fun artRequestOf(fields: Map<Int, Any?>): ArtRequest =
+        requireNotNull(router.handleMessage(fields).artRequest) { "expected an art request" }
+
+    @Test
+    fun `a get art command is surfaced to the caller instead of being served here`() {
+        // The router must not fetch the image: that needs the Cast metadata and an HTTP client,
+        // both of which live in the app module (§12.1 step 4).
+        val request = artRequestOf(
+            artCommandFields(maxEdge = 48, format = Protocol.ART_FORMAT_BW_1BIT, token = 31L, requestId = 5)
+        )
+
+        assertEquals(5L, request.requestId)
+        assertEquals(31L, request.token)
+        assertEquals(48, request.maxEdge)
+        assertEquals(Protocol.ART_FORMAT_BW_1BIT, request.format)
+    }
+
+    @Test
+    fun `a get art command is answered with a complete status and no error`() {
+        val reply = router.handleMessage(artCommandFields())
+
+        assertCompleteStatus(reply.fields)
+        assertEquals(Protocol.ERROR_NONE, errorCodeOf(reply.fields))
+        assertEquals(Protocol.MSG_STATUS, reply.fields[Protocol.KEY_MESSAGE_TYPE])
+    }
+
+    @Test
+    fun `a get art command reaches none of the Cast verbs`() {
+        router.handleMessage(artCommandFields())
+        assertEquals(0, cast.totalCommandCalls, "art is not a state change")
+    }
+
+    @Test
+    fun `the requested edge is clamped to ART_MAX_EDGE`() {
+        assertEquals(Protocol.ART_MAX_EDGE, artRequestOf(artCommandFields(maxEdge = 240)).maxEdge)
+        assertEquals(Protocol.ART_MAX_EDGE, artRequestOf(artCommandFields(maxEdge = null)).maxEdge)
+        assertEquals(20, artRequestOf(artCommandFields(maxEdge = 20)).maxEdge)
+    }
+
+    @Test
+    fun `a repeated get art request id is answered again, not suppressed`() {
+        // §12.3 - GET_ART is idempotent like GET_STATUS. Suppressing a retry would leave a watch
+        // whose transfer died mid-run waiting forever for chunks that never come.
+        val first = router.handleMessage(artCommandFields(requestId = 12))
+        val retry = router.handleMessage(artCommandFields(requestId = 12))
+
+        assertEquals(first.artRequest, retry.artRequest)
+        assertEquals(12L, requireNotNull(retry.artRequest).requestId)
+        assertCompleteStatus(retry.fields)
+    }
+
+    @Test
+    fun `a get art request does not spend a request id for the commands that do dedup`() {
+        // The art request must not mark its ID applied, or a state-changing command that happened
+        // to reuse it would be swallowed.
+        router.handleMessage(artCommandFields(requestId = 3))
+        router.handle(commandFields(Protocol.CMD_VOLUME_DELTA, requestId = 3, argument = 5))
+
+        assertEquals(1, cast.volumeCalls)
+        assertEquals(listOf(5), cast.volumeDeltas)
+    }
+
+    @Test
+    fun `a get art asking for a format this revision cannot render is unsupported`() {
+        // §12.2 - the phone renders whatever the watch asked for, but only formats that exist.
+        val reply = router.handleMessage(artCommandFields(format = 3))
+
+        assertEquals(Protocol.ERROR_UNSUPPORTED, errorCodeOf(reply.fields))
+        assertCompleteStatus(reply.fields)
+        assertNull(reply.artRequest, "nothing renderable was asked for")
+    }
+
+    @Test
+    fun `a get art with no format at all is unsupported rather than guessed`() {
+        val reply = router.handleMessage(artCommandFields(format = null))
+
+        assertEquals(Protocol.ERROR_UNSUPPORTED, errorCodeOf(reply.fields))
+        assertNull(reply.artRequest)
+    }
+
+    @Test
+    fun `a version mismatch on a get art starts no transfer`() {
+        val reply = router.handleMessage(artCommandFields(version = 2))
+
+        assertEquals(Protocol.ERROR_VERSION_MISMATCH, errorCodeOf(reply.fields))
+        assertNull(reply.artRequest)
+    }
+
+    @Test
+    fun `no other command produces an art request`() {
+        for (command in listOf(
+            Protocol.CMD_GET_STATUS,
+            Protocol.CMD_TOGGLE_PLAY_PAUSE,
+            Protocol.CMD_VOLUME_DELTA,
+            Protocol.CMD_TOGGLE_MUTE,
+            Protocol.CMD_SEEK_DELTA,
+            99,
+        )) {
+            val reply = router.handleMessage(commandFields(command, requestId = command + 100))
+            assertNull(reply.artRequest, "command $command must not start a transfer")
+        }
+    }
+
+    @Test
+    fun `handle returns exactly the fields handleMessage carries`() {
+        // The pre-album-art entry point still works and still answers everything.
+        val fields = artCommandFields(requestId = 7)
+        assertEquals(router.handleMessage(fields).fields, router.handle(fields))
+    }
+
+    @Test
+    fun `every reply carries the snapshot's artwork token`() {
+        cast.currentSnapshot = sampleSnapshot(artToken = 555L)
+
+        assertEquals(555L, router.handle(commandFields(Protocol.CMD_GET_STATUS))[Protocol.KEY_ART_TOKEN])
+        assertEquals(555L, router.handle(artCommandFields())[Protocol.KEY_ART_TOKEN])
+        assertEquals(
+            555L,
+            router.handle(commandFields(Protocol.CMD_TOGGLE_PLAY_PAUSE, requestId = 2))[Protocol.KEY_ART_TOKEN],
         )
     }
 }

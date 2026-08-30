@@ -22,6 +22,7 @@ class StatusCodecTest {
             Protocol.KEY_REQUEST_ID,
             Protocol.KEY_POSITION_SECONDS,
             Protocol.KEY_DURATION_SECONDS,
+            Protocol.KEY_ART_TOKEN,
         )
         val TEXT_KEYS = listOf(
             Protocol.KEY_TITLE,
@@ -224,5 +225,39 @@ class StatusCodecTest {
         assertEquals(COMPLETE_STATUS_KEYS, merged.keys)
         assertEquals(Protocol.ERROR_UNSUPPORTED, merged[Protocol.KEY_ERROR_CODE])
         assertEquals("Living Room TV", merged[Protocol.KEY_DEVICE_NAME], "the snapshot survives")
+    }
+
+    // ---- §12.1 the artwork token ---------------------------------------------------------
+
+    @Test
+    fun `every status carries the artwork token`() {
+        val fields = StatusCodec.encode(sampleSnapshot(artToken = 4242L), requestId = 1L)
+        assertEquals(4242L, fields[Protocol.KEY_ART_TOKEN])
+    }
+
+    @Test
+    fun `no artwork is the token zero, not a missing key`() {
+        // §6.4 - a STATUS is a complete snapshot, so "no artwork" still occupies its key and the
+        // watch can compare it with the token it holds without merging a stale field.
+        val fields = StatusCodec.encode(sampleSnapshot(artToken = 0L), requestId = 1L)
+        assertTrue(fields.containsKey(Protocol.KEY_ART_TOKEN))
+        assertEquals(0L, fields[Protocol.KEY_ART_TOKEN])
+    }
+
+    @Test
+    fun `the artwork token is carried as a uint32`() {
+        val negative = StatusCodec.encode(sampleSnapshot(artToken = -1L), 1L)
+        assertEquals(0L, negative[Protocol.KEY_ART_TOKEN])
+
+        val huge = StatusCodec.encode(sampleSnapshot(artToken = Long.MAX_VALUE), 1L)
+        assertEquals(4_294_967_295L, huge[Protocol.KEY_ART_TOKEN])
+    }
+
+    @Test
+    fun `the error overlay does not touch the artwork token`() {
+        // encodeError is a partial overlay (§11.1): blanking the token here would make the watch
+        // re-fetch an image it already has every time anything went wrong.
+        val fields = StatusCodec.encodeError(Protocol.ERROR_NO_SESSION, "Pick a device", 8L)
+        assertFalse(fields.containsKey(Protocol.KEY_ART_TOKEN))
     }
 }

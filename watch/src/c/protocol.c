@@ -308,3 +308,254 @@ uint32_t protocol_next_request_id(uint32_t current) {
   }
   return current + 1u;
 }
+
+/* ===================================================================== */
+/* protocol.md §12 — album art reassembly.                               */
+/*                                                                       */
+/* Still pure: no malloc, no string.h, no globals. The buffer belongs to  */
+/* main.c and arrives as an argument, so the whole state machine can be   */
+/* driven from the host test binary with a plain array.                   */
+/* ===================================================================== */
+
+void art_transfer_init(ArtTransfer *art) {
+  if (art == NULL) {
+    return;
+  }
+  art->token = 0u;
+  art->total_bytes = 0u;
+  art->received_bytes = 0u;
+  art->width = 0u;
+  art->height = 0u;
+  art->format = (uint8_t)ART_FORMAT_NONE;
+  art->attempts = 0u;
+  art->active = false;
+  art->complete = false;
+  art->gave_up = false;
+}
+
+/* Forget the payload but keep the token and the retry budget: an abort must
+   not hand the same token a fresh set of retries. */
+static void art_reset_payload(ArtTransfer *art) {
+  art->total_bytes = 0u;
+  art->received_bytes = 0u;
+  art->width = 0u;
+  art->height = 0u;
+  art->format = (uint8_t)ART_FORMAT_NONE;
+  art->active = false;
+  art->complete = false;
+}
+
+uint32_t art_bytes_per_row(uint8_t width, uint8_t format) {
+  if (width == 0u) {
+    return 0u;
+  }
+  switch (format) {
+    case (uint8_t)ART_FORMAT_COLOR_8BIT:
+      return (uint32_t)width;
+    case (uint8_t)ART_FORMAT_BW_1BIT:
+      /* §12.2: each row padded to a whole byte. */
+      return ((uint32_t)width + 7u) / 8u;
+    default:
+      return 0u;
+  }
+}
+
+uint32_t art_payload_size(uint8_t width, uint8_t height, uint8_t format) {
+  if (height == 0u) {
+    return 0u;
+  }
+  const uint32_t row = art_bytes_per_row(width, format);
+  if (row == 0u) {
+    return 0u;
+  }
+  /* width and height are uint8_t, so the largest product is 255 * 255 =
+     65025 and the multiplication cannot overflow a uint32_t. */
+  return row * (uint32_t)height;
+}
+
+uint8_t art_clamp_edge(int32_t edge) {
+  if (edge < 1) {
+    return 1u;
+  }
+  if (edge > ART_MAX_EDGE) {
+    return (uint8_t)ART_MAX_EDGE;
+  }
+  return (uint8_t)edge;
+}
+
+uint8_t art_reverse_bits(uint8_t byte) {
+  uint8_t out = 0u;
+  for (uint8_t i = 0u; i < 8u; i++) {
+    out = (uint8_t)((out << 1) | (uint8_t)((byte >> i) & 1u));
+  }
+  return out;
+}
+
+ArtTokenAction art_transfer_on_status_token(ArtTransfer *art, uint32_t token) {
+  if (art == NULL) {
+    return ART_TOKEN_UNCHANGED;
+  }
+
+  if (token == art->token) {
+    /* §12.1/§12.3: equal token — nothing to do, whether we already hold the
+       image, are still assembling it, or gave up on it. This is the clause
+       that stops a pause or a volume change from re-fetching, and the one
+       that stops a permanently failing image from looping forever. */
+    return ART_TOKEN_UNCHANGED;
+  }
+
+  if (token == 0u) {
+    /* §12.1: 0 means "no artwork for this media". Drop what we hold. */
+    art_transfer_init(art);
+    return ART_TOKEN_CLEARED;
+  }
+
+  /* A different, non-zero token: a new image, and a fresh retry budget. */
+  art_transfer_init(art);
+  art->token = token;
+  return ART_TOKEN_FETCH;
+}
+
+bool art_transfer_request(ArtTransfer *art) {
+  if (art == NULL || art->token == 0u) {
+    return false;
+  }
+  if (art->complete) {
+    return false; /* §12.1: never re-fetch an image we already have. */
+  }
+  if (art->gave_up) {
+    return false;
+  }
+  if (art->attempts >= (uint8_t)ART_MAX_ATTEMPTS) {
+    art->gave_up = true;
+    return false;
+  }
+  art->attempts++;
+  return true;
+}
+
+void art_transfer_discard(ArtTransfer *art) {
+  if (art == NULL) {
+    return;
+  }
+  art_reset_payload(art);
+  art->gave_up = true;
+}
+
+ArtChunkResult art_transfer_receive(ArtTransfer *art, const ArtChunk *chunk,
+                                    uint8_t *buffer, size_t buffer_size) {
+  if (art == NULL || chunk == NULL) {
+    return ART_CHUNK_DROPPED;
+  }
+
+  /* ------------------------------------------------------------------ 1.
+     §12.3, first rule and first check: "a chunk whose ART_TOKEN is not the
+     token the watch is currently assembling is dropped". It is deliberately
+     ahead of every size and offset check, so a chunk left over from the
+     previous track cannot abort the transfer that replaced it — that is the
+     whole point of the rule. */
+  if (chunk->token == 0u || chunk->token != art->token) {
+    return ART_CHUNK_DROPPED;
+  }
+
+  /* Already rendered, or already given up on: further chunks are noise. */
+  if (art->complete || art->gave_up) {
+    return ART_CHUNK_DROPPED;
+  }
+
+  /* ------------------------------------------------------------------ 2.
+     §12.2: the exact size is a function of the geometry, so it is known
+     before a single byte is stored. An unusable geometry is not a transfer
+     we can ever finish. */
+  const uint32_t expected = art_payload_size(chunk->width, chunk->height,
+                                             chunk->format);
+  if (expected == 0u) {
+    art_reset_payload(art);
+    return ART_CHUNK_ABORTED;
+  }
+
+  /* §12.3/§12.4: too big is refused outright — never truncated, and never
+     allocated for. */
+  if (expected > (uint32_t)ART_MAX_BYTES ||
+      chunk->total_bytes > (uint32_t)ART_MAX_BYTES) {
+    art_reset_payload(art);
+    art->gave_up = true; /* the size will not change; retrying is pointless */
+    return ART_CHUNK_TOO_LARGE;
+  }
+
+  /* The declared total must agree with the geometry, or one of the two is
+     lying and we cannot know when the image is finished. */
+  if (chunk->total_bytes != expected) {
+    art_reset_payload(art);
+    return ART_CHUNK_ABORTED;
+  }
+
+  /* ------------------------------------------------------------------ 3.
+     §12.3: a change of ART_TOTAL_BYTES / ART_WIDTH / ART_HEIGHT mid-transfer
+     aborts. Format is in the list too: it determines the layout of every
+     byte already stored. Checked before the buffer-capacity test below so
+     that a geometry change is always reported as the abort it is, whichever
+     direction the size moved in. */
+  if (art->active &&
+      (chunk->total_bytes != art->total_bytes || chunk->width != art->width ||
+       chunk->height != art->height || chunk->format != art->format)) {
+    art_reset_payload(art);
+    return ART_CHUNK_ABORTED;
+  }
+
+  /* A buffer the caller could not provide counts as the same refusal as an
+     oversized payload: we will not store a partial image. */
+  if (buffer == NULL || (uint32_t)buffer_size < expected) {
+    art_reset_payload(art);
+    art->gave_up = true;
+    return ART_CHUNK_TOO_LARGE;
+  }
+
+  if (!art->active) {
+    /* §12.1 step 4: chunks arrive in ascending offset order, so a transfer
+       that does not start at 0 has already lost bytes. */
+    if (chunk->offset != 0u) {
+      return ART_CHUNK_ABORTED;
+    }
+    art->total_bytes = chunk->total_bytes;
+    art->width = chunk->width;
+    art->height = chunk->height;
+    art->format = chunk->format;
+    art->received_bytes = 0u;
+    art->active = true;
+  }
+
+  /* ------------------------------------------------------------------ 4. */
+  if (chunk->data == NULL || chunk->length == 0u) {
+    art_reset_payload(art);
+    return ART_CHUNK_ABORTED;
+  }
+
+  /* §12.3: a gap in ART_OFFSET aborts. Contiguity is the whole invariant —
+     received_bytes is both "how much we have" and "where the next chunk must
+     start", which is only true while there are no holes. A re-sent chunk
+     (offset < received) is a hole in the other direction and aborts too. */
+  if (chunk->offset != art->received_bytes) {
+    art_reset_payload(art);
+    return ART_CHUNK_ABORTED;
+  }
+
+  /* §12.3: a chunk that would overrun ART_TOTAL_BYTES is rejected. Written
+     as a subtraction so the sum cannot wrap. */
+  if (chunk->length > art->total_bytes - chunk->offset) {
+    art_reset_payload(art);
+    return ART_CHUNK_ABORTED;
+  }
+
+  for (uint32_t i = 0u; i < chunk->length; i++) {
+    buffer[chunk->offset + i] = chunk->data[i];
+  }
+  art->received_bytes += chunk->length;
+
+  if (art->received_bytes == art->total_bytes) {
+    art->active = false;
+    art->complete = true;
+    return ART_CHUNK_COMPLETE;
+  }
+  return ART_CHUNK_ACCEPTED;
+}

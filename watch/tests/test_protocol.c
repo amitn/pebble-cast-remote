@@ -18,6 +18,16 @@
  *   - UUID matches protocol.md (and watch/package.json, when the path is
  *     supplied via -DWATCH_PACKAGE_JSON)
  *
+ * and every row marked "C" in protocol/protocol.md §12.5:
+ *   - payload size computed correctly for both formats
+ *   - oversized payload -> ERROR_ART_TOO_LARGE, not truncation
+ *   - chunk with a stale token is dropped
+ *   - offset gap aborts and frees the buffer
+ *   - overrunning chunk is rejected
+ *   - retry limit is honoured per token
+ *   - token unchanged -> no refetch
+ *   - every §5.3 state renders with no artwork
+ *
  * Build and run with scripts/test-watch.
  */
 #define TEST_HARNESS_DEFINE_GLOBALS
@@ -80,7 +90,10 @@ static bool key_is_defined(uint32_t key) {
       (uint32_t)KEY_MUTED,             (uint32_t)KEY_TITLE,
       (uint32_t)KEY_POSITION_SECONDS,  (uint32_t)KEY_DURATION_SECONDS,
       (uint32_t)KEY_DEVICE_NAME,       (uint32_t)KEY_ERROR_CODE,
-      (uint32_t)KEY_ERROR_TEXT};
+      (uint32_t)KEY_ERROR_TEXT,        (uint32_t)KEY_ART_TOKEN,
+      (uint32_t)KEY_ART_TOTAL_BYTES,   (uint32_t)KEY_ART_OFFSET,
+      (uint32_t)KEY_ART_DATA,          (uint32_t)KEY_ART_WIDTH,
+      (uint32_t)KEY_ART_HEIGHT,        (uint32_t)KEY_ART_FORMAT};
   for (size_t i = 0; i < sizeof(defined_keys) / sizeof(defined_keys[0]); i++) {
     if (defined_keys[i] == key) {
       return true;
@@ -139,18 +152,27 @@ static void test_key_values(void) {
   TEST_EQ(KEY_DEVICE_NAME, 17);
   TEST_EQ(KEY_ERROR_CODE, 20);
   TEST_EQ(KEY_ERROR_TEXT, 21);
+  /* §1, album art. 18 is out of sequence in the table and in the enum; it is
+     spelled out here so a "tidy-up" that renumbers it fails loudly. */
+  TEST_EQ(KEY_ART_TOKEN, 18);
+  TEST_EQ(KEY_ART_TOTAL_BYTES, 22);
+  TEST_EQ(KEY_ART_OFFSET, 23);
+  TEST_EQ(KEY_ART_DATA, 24);
+  TEST_EQ(KEY_ART_WIDTH, 25);
+  TEST_EQ(KEY_ART_HEIGHT, 26);
+  TEST_EQ(KEY_ART_FORMAT, 27);
 }
 
-/* §1: "Keys 5-9, 18-19, and 22+ are reserved. A receiver ignores unknown
-   keys." The watch ignores a key by never looking it up, so the assertion
-   available to a pure-C test is that no reserved key is claimed. */
+/* §1: "Keys 5-9, 19, and 28+ are reserved. A receiver ignores unknown keys."
+   The watch ignores a key by never looking it up, so the assertion available
+   to a pure-C test is that no reserved key is claimed. 18 and 22..27 left the
+   reserved range when §12 claimed them for album art. */
 static void test_reserved_keys_unclaimed(void) {
   for (uint32_t key = 5; key <= 9; key++) {
     TEST_FALSE(key_is_defined(key));
   }
-  TEST_FALSE(key_is_defined(18));
   TEST_FALSE(key_is_defined(19));
-  for (uint32_t key = 22; key <= 64; key++) {
+  for (uint32_t key = 28; key <= 64; key++) {
     TEST_FALSE(key_is_defined(key));
   }
   /* And every documented key really is claimed. */
@@ -158,6 +180,10 @@ static void test_reserved_keys_unclaimed(void) {
   TEST_TRUE(key_is_defined(4));
   TEST_TRUE(key_is_defined(10));
   TEST_TRUE(key_is_defined(21));
+  TEST_TRUE(key_is_defined(18));
+  for (uint32_t key = 22; key <= 27; key++) {
+    TEST_TRUE(key_is_defined(key));
+  }
 }
 
 static void test_message_type_values(void) {
@@ -165,6 +191,7 @@ static void test_message_type_values(void) {
   TEST_EQ(MSG_STATUS, 2);
   TEST_EQ(MSG_ACK, 3);
   TEST_EQ(MSG_ERROR, 4);
+  TEST_EQ(MSG_ART_CHUNK, 5);
 }
 
 static void test_command_values(void) {
@@ -173,6 +200,7 @@ static void test_command_values(void) {
   TEST_EQ(CMD_VOLUME_DELTA, 3);
   TEST_EQ(CMD_TOGGLE_MUTE, 4);
   TEST_EQ(CMD_SEEK_DELTA, 5);
+  TEST_EQ(CMD_GET_ART, 6);
   TEST_EQ(PROTOCOL_VOLUME_STEP, 5);
   TEST_EQ(PROTOCOL_VOLUME_DELTA_LIMIT, 20);
   /* §3: "Sender emits +/-30; receiver clamps to [-300, +300]". */
@@ -196,6 +224,8 @@ static void test_error_code_values(void) {
   TEST_EQ(ERROR_COMMAND_FAILED, 4);
   TEST_EQ(ERROR_UNSUPPORTED, 5);
   TEST_EQ(ERROR_MALFORMED, 6);
+  /* §12.4. */
+  TEST_EQ(ERROR_ART_TOO_LARGE, 7);
 }
 
 /* ------------------------------------------------------------ cast_state */
@@ -930,6 +960,889 @@ static void test_request_id_never_zero(void) {
   TEST_TRUE(saw_one);
 }
 
+
+/* ===================================================================== */
+/* protocol.md §12 — album art.                                          */
+/*                                                                       */
+/* §12.5 assigns seven rows to C, and each has a test named after it:    */
+/*   payload size, both formats  -> test_art_payload_size_both_formats   */
+/*   oversized -> TOO_LARGE      -> test_art_oversized_is_refused_*      */
+/*   stale token dropped         -> test_art_stale_token_chunk_dropped   */
+/*   offset gap aborts + frees   -> test_art_offset_gap_aborts           */
+/*   overrunning chunk rejected  -> test_art_overrunning_chunk_rejected  */
+/*   retry limit per token       -> test_art_retry_limit_*               */
+/*   unchanged token, no refetch -> test_art_unchanged_token_*           */
+/*   every §5.3 state with no art-> test_art_every_state_renders_*       */
+/* ===================================================================== */
+
+/* Deliberately larger than any payload the protocol permits. Two reasons:
+   the slack past the end is filled with a known byte so an overrun has
+   somewhere visible to land, and an oversized image is then refused by the
+   ART_MAX_BYTES rule rather than incidentally by a short buffer. */
+#define ART_TEST_BUFFER_BYTES (ART_MAX_BYTES + 512)
+
+typedef struct {
+  ArtTransfer art;
+  uint8_t buffer[ART_TEST_BUFFER_BYTES];
+} ArtFixture;
+
+/* 0xA5 everywhere: any byte the state machine wrote is visibly not this. */
+static void art_fixture_init(ArtFixture *fixture, uint32_t token) {
+  art_transfer_init(&fixture->art);
+  memset(fixture->buffer, 0xA5, sizeof(fixture->buffer));
+  if (token != 0u) {
+    TEST_EQ(art_transfer_on_status_token(&fixture->art, token),
+            ART_TOKEN_FETCH);
+    TEST_TRUE(art_transfer_request(&fixture->art)); /* the first attempt */
+  }
+}
+
+static ArtChunk art_chunk(uint32_t token, uint8_t width, uint8_t height,
+                          uint8_t format, uint32_t offset,
+                          const uint8_t *data, uint32_t length) {
+  ArtChunk chunk;
+  chunk.token = token;
+  chunk.total_bytes = art_payload_size(width, height, format);
+  chunk.offset = offset;
+  chunk.data = data;
+  chunk.length = length;
+  chunk.width = width;
+  chunk.height = height;
+  chunk.format = format;
+  return chunk;
+}
+
+/* A byte array whose value at index i is a function of i, so a chunk landing
+   at the wrong offset is visible rather than plausible. */
+static void art_fill_pattern(uint8_t *out, size_t length, size_t base) {
+  for (size_t i = 0; i < length; i++) {
+    out[i] = (uint8_t)((base + i) * 7u + 3u);
+  }
+}
+
+/* ------------------------------------------- §12.2 sizes and bit packing */
+
+static void test_art_payload_size_both_formats(void) {
+  /* Format 1: one byte per pixel, no row padding. */
+  TEST_EQ(art_payload_size(1, 1, ART_FORMAT_COLOR_8BIT), 1u);
+  TEST_EQ(art_payload_size(64, 64, ART_FORMAT_COLOR_8BIT), 4096u);
+  TEST_EQ(art_payload_size(48, 48, ART_FORMAT_COLOR_8BIT), 2304u);
+  TEST_EQ(art_payload_size(40, 30, ART_FORMAT_COLOR_8BIT), 1200u);
+  /* Not square: the phone preserves the aspect ratio, so it need not be. */
+  TEST_EQ(art_payload_size(64, 36, ART_FORMAT_COLOR_8BIT), 2304u);
+
+  /* Format 2: height * ceil(width / 8) — every row padded to a whole byte. */
+  TEST_EQ(art_payload_size(64, 64, ART_FORMAT_BW_1BIT), 512u);
+  TEST_EQ(art_payload_size(48, 48, ART_FORMAT_BW_1BIT), 288u);
+  TEST_EQ(art_payload_size(8, 8, ART_FORMAT_BW_1BIT), 8u);
+  /* The padding rows: 1..8 px all cost one byte, 9 px costs two. */
+  TEST_EQ(art_payload_size(1, 1, ART_FORMAT_BW_1BIT), 1u);
+  TEST_EQ(art_payload_size(7, 1, ART_FORMAT_BW_1BIT), 1u);
+  TEST_EQ(art_payload_size(9, 1, ART_FORMAT_BW_1BIT), 2u);
+  TEST_EQ(art_payload_size(17, 3, ART_FORMAT_BW_1BIT), 9u);
+  /* 33 px is 5 bytes a row, NOT 4.125 rounded down. */
+  TEST_EQ(art_payload_size(33, 10, ART_FORMAT_BW_1BIT), 50u);
+
+  /* Rows, on their own. */
+  TEST_EQ(art_bytes_per_row(64, ART_FORMAT_COLOR_8BIT), 64u);
+  TEST_EQ(art_bytes_per_row(64, ART_FORMAT_BW_1BIT), 8u);
+  TEST_EQ(art_bytes_per_row(40, ART_FORMAT_BW_1BIT), 5u);
+  TEST_EQ(art_bytes_per_row(41, ART_FORMAT_BW_1BIT), 6u);
+
+  /* 0 means "cannot render this", never "zero bytes": a zero dimension and
+     an undefined format are both unusable. */
+  TEST_EQ(art_payload_size(0, 10, ART_FORMAT_COLOR_8BIT), 0u);
+  TEST_EQ(art_payload_size(10, 0, ART_FORMAT_COLOR_8BIT), 0u);
+  TEST_EQ(art_payload_size(10, 10, ART_FORMAT_NONE), 0u);
+  TEST_EQ(art_payload_size(10, 10, 3), 0u);
+  TEST_EQ(art_payload_size(10, 10, 255), 0u);
+  TEST_EQ(art_bytes_per_row(0, ART_FORMAT_COLOR_8BIT), 0u);
+  TEST_EQ(art_bytes_per_row(10, 99), 0u);
+
+  /* uint8 dimensions cannot overflow the uint32 product. */
+  TEST_EQ(art_payload_size(255, 255, ART_FORMAT_COLOR_8BIT), 65025u);
+}
+
+static void test_art_clamp_edge(void) {
+  /* §12.3: "a request above the edge limit is clamped", not rejected. */
+  TEST_EQ(ART_MAX_EDGE, 64);
+  TEST_EQ(ART_MAX_BYTES, 4096);
+  TEST_EQ(art_clamp_edge(64), 64u);
+  TEST_EQ(art_clamp_edge(65), 64u);
+  TEST_EQ(art_clamp_edge(1000), 64u);
+  TEST_EQ(art_clamp_edge(0x7FFFFFFF), 64u);
+  TEST_EQ(art_clamp_edge(48), 48u);
+  TEST_EQ(art_clamp_edge(1), 1u);
+  TEST_EQ(art_clamp_edge(0), 1u);
+  TEST_EQ(art_clamp_edge(-1), 1u);
+  TEST_EQ(art_clamp_edge(-1000000), 1u);
+
+  /* The edge ceiling and the byte ceiling agree: a format-1 square at the
+     maximum edge is exactly the maximum payload, so 64 really is the top. */
+  TEST_EQ(art_payload_size(ART_MAX_EDGE, ART_MAX_EDGE, ART_FORMAT_COLOR_8BIT),
+          (uint32_t)ART_MAX_BYTES);
+}
+
+static void test_art_reverse_bits(void) {
+  /* §12.2 packs 1-bit rows MSB first; a Pebble 1-bit GBitmap is LSB first. */
+  TEST_EQ(art_reverse_bits(0x00u), 0x00u);
+  TEST_EQ(art_reverse_bits(0xFFu), 0xFFu);
+  TEST_EQ(art_reverse_bits(0x80u), 0x01u);
+  TEST_EQ(art_reverse_bits(0x01u), 0x80u);
+  TEST_EQ(art_reverse_bits(0xC0u), 0x03u);
+  TEST_EQ(art_reverse_bits(0x0Fu), 0xF0u);
+  TEST_EQ(art_reverse_bits(0xA5u), 0xA5u); /* 10100101 is its own mirror */
+  TEST_EQ(art_reverse_bits(0x12u), 0x48u);
+  /* Reversing twice is the identity, for every byte there is. */
+  for (unsigned int i = 0; i < 256u; i++) {
+    if (art_reverse_bits(art_reverse_bits((uint8_t)i)) != (uint8_t)i) {
+      TEST_EQ(art_reverse_bits(art_reverse_bits((uint8_t)i)), i);
+    }
+  }
+  TEST_TRUE(true); /* the loop above only reports on a mismatch */
+}
+
+/* ------------------------------------------------- §12.1 the happy path */
+
+static void test_art_assembles_in_order(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 0x1234u);
+
+  uint8_t payload[288]; /* 48x48, 1-bit */
+  art_fill_pattern(payload, sizeof(payload), 0);
+  TEST_EQ(art_payload_size(48, 48, ART_FORMAT_BW_1BIT), sizeof(payload));
+
+  /* Four chunks of 72 bytes, ascending, contiguous. */
+  for (uint32_t offset = 0; offset < sizeof(payload); offset += 72u) {
+    const ArtChunk chunk = art_chunk(0x1234u, 48, 48, ART_FORMAT_BW_1BIT,
+                                     offset, payload + offset, 72u);
+    const ArtChunkResult result = art_transfer_receive(
+        &fixture.art, &chunk, fixture.buffer, sizeof(fixture.buffer));
+    if (offset + 72u == sizeof(payload)) {
+      TEST_EQ(result, ART_CHUNK_COMPLETE);
+    } else {
+      TEST_EQ(result, ART_CHUNK_ACCEPTED);
+      TEST_FALSE(fixture.art.complete);
+    }
+  }
+
+  TEST_TRUE(fixture.art.complete);
+  TEST_FALSE(fixture.art.active);
+  TEST_EQ(fixture.art.received_bytes, sizeof(payload));
+  TEST_EQ(fixture.art.width, 48);
+  TEST_EQ(fixture.art.height, 48);
+  TEST_EQ(fixture.art.format, ART_FORMAT_BW_1BIT);
+  TEST_MEM_EQ(fixture.buffer, payload, sizeof(payload));
+  /* Nothing was written past the payload. */
+  TEST_EQ(fixture.buffer[sizeof(payload)], 0xA5u);
+
+  /* And a finished image is never re-requested (§12.1 step 2). */
+  TEST_FALSE(art_transfer_request(&fixture.art));
+}
+
+static void test_art_single_chunk_transfer(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 7u);
+
+  uint8_t payload[64]; /* 8x8, one byte per pixel */
+  art_fill_pattern(payload, sizeof(payload), 11);
+
+  const ArtChunk chunk =
+      art_chunk(7u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, sizeof(payload));
+  TEST_EQ(art_transfer_receive(&fixture.art, &chunk, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+  TEST_MEM_EQ(fixture.buffer, payload, sizeof(payload));
+
+  /* A duplicate of the last chunk after completion is noise, not an abort. */
+  TEST_EQ(art_transfer_receive(&fixture.art, &chunk, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+  TEST_TRUE(fixture.art.complete);
+}
+
+/* --------------------------------- §12.5: chunk with a stale token dropped */
+
+static void test_art_stale_token_chunk_dropped(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 100u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  /* Half of token 100 is in the buffer. */
+  const ArtChunk first =
+      art_chunk(100u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &first, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ACCEPTED);
+  TEST_EQ(fixture.art.received_bytes, 32u);
+
+  /* Now a chunk for a DIFFERENT token arrives — the track changed on the
+     phone mid-transfer. §12.3: dropped. Not merged, and above all not an
+     abort: the transfer we care about must survive it untouched. */
+  uint8_t other[64];
+  art_fill_pattern(other, sizeof(other), 200);
+  const ArtChunk stale =
+      art_chunk(101u, 8, 8, ART_FORMAT_COLOR_8BIT, 32u, other, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &stale, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+  TEST_EQ(fixture.art.received_bytes, 32u);
+  TEST_TRUE(fixture.art.active);
+  TEST_EQ(fixture.art.token, 100u);
+
+  /* A stale chunk that WOULD have been a fatal violation for our token — a
+     wild offset, a different geometry, an oversized payload — is still just
+     dropped, because the token is checked before any of that. */
+  const ArtChunk stale_gap =
+      art_chunk(101u, 8, 8, ART_FORMAT_COLOR_8BIT, 900u, other, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &stale_gap, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+  const ArtChunk stale_huge =
+      art_chunk(101u, 255, 255, ART_FORMAT_COLOR_8BIT, 0u, other, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &stale_huge, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+  TEST_EQ(fixture.art.received_bytes, 32u);
+  TEST_TRUE(fixture.art.active);
+  TEST_FALSE(fixture.art.gave_up);
+
+  /* A token of 0 is "no artwork" (§12.1), never a chunk identity. */
+  const ArtChunk zero =
+      art_chunk(0u, 8, 8, ART_FORMAT_COLOR_8BIT, 32u, other, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &zero, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+
+  /* The real transfer then finishes as if none of that had happened. */
+  const ArtChunk second =
+      art_chunk(100u, 8, 8, ART_FORMAT_COLOR_8BIT, 32u, payload + 32, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &second, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+  TEST_MEM_EQ(fixture.buffer, payload, sizeof(payload));
+}
+
+static void test_art_chunk_before_any_request_dropped(void) {
+  /* Nothing in flight: an unsolicited chunk is not ours. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 0u);
+  TEST_EQ(fixture.art.token, 0u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  const ArtChunk chunk =
+      art_chunk(5u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &chunk, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+  TEST_FALSE(fixture.art.active);
+  TEST_FALSE(fixture.art.complete);
+
+  /* NULL arguments are dropped too, never dereferenced. */
+  TEST_EQ(art_transfer_receive(NULL, &chunk, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+  TEST_EQ(art_transfer_receive(&fixture.art, NULL, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+}
+
+/* ----------------------------------- §12.5: offset gap aborts and frees */
+
+static void test_art_offset_gap_aborts(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 42u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  const ArtChunk first =
+      art_chunk(42u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &first, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ACCEPTED);
+
+  /* 16 bytes are in; the next chunk claims to start at 32. Byte 16..31 would
+     be whatever was in the buffer, so the image is unrecoverable. */
+  const ArtChunk gap =
+      art_chunk(42u, 8, 8, ART_FORMAT_COLOR_8BIT, 32u, payload + 32, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &gap, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+
+  /* Aborted means the partial payload is disowned — this is what tells
+     main.c to free the buffer — while the token and its retry budget stay,
+     so the abort cannot buy itself an unlimited number of fresh attempts. */
+  TEST_FALSE(fixture.art.active);
+  TEST_FALSE(fixture.art.complete);
+  TEST_EQ(fixture.art.received_bytes, 0u);
+  TEST_EQ(fixture.art.total_bytes, 0u);
+  TEST_EQ(fixture.art.token, 42u);
+  TEST_EQ(fixture.art.attempts, 1);
+
+  /* A retry starts over from offset 0 and succeeds. */
+  TEST_TRUE(art_transfer_request(&fixture.art));
+  TEST_EQ(fixture.art.attempts, 2);
+  const ArtChunk retry =
+      art_chunk(42u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &retry, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+  TEST_MEM_EQ(fixture.buffer, payload, sizeof(payload));
+}
+
+static void test_art_backwards_offset_aborts(void) {
+  /* A re-sent chunk is a hole in the other direction: accepting it would
+     leave received_bytes lying about how much is contiguous. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 42u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  const ArtChunk first =
+      art_chunk(42u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &first, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ACCEPTED);
+  TEST_EQ(art_transfer_receive(&fixture.art, &first, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  TEST_EQ(fixture.art.received_bytes, 0u);
+}
+
+static void test_art_first_chunk_must_start_at_zero(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 9u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  /* §12.1 step 4: chunks come in ascending offset order, so a transfer whose
+     first chunk is not at 0 has already dropped its opening bytes. */
+  const ArtChunk late =
+      art_chunk(9u, 8, 8, ART_FORMAT_COLOR_8BIT, 16u, payload + 16, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &late, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  TEST_FALSE(fixture.art.active);
+  TEST_EQ(fixture.art.received_bytes, 0u);
+}
+
+static void test_art_geometry_change_aborts(void) {
+  /* §12.3: a change of ART_TOTAL_BYTES / ART_WIDTH / ART_HEIGHT mid-transfer
+     aborts. Every one of the three, plus the format, is checked. */
+  static const struct {
+    const char *what;
+    uint8_t width;
+    uint8_t height;
+    uint8_t format;
+  } cases[] = {
+      {"width", 16, 8, ART_FORMAT_COLOR_8BIT},
+      {"height", 8, 16, ART_FORMAT_COLOR_8BIT},
+      {"format", 8, 8, ART_FORMAT_BW_1BIT},
+      {"smaller", 4, 4, ART_FORMAT_COLOR_8BIT},
+  };
+
+  uint8_t payload[256];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    static ArtFixture fixture;
+    art_fixture_init(&fixture, 77u);
+
+    const ArtChunk first =
+        art_chunk(77u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+    TEST_EQ(art_transfer_receive(&fixture.art, &first, fixture.buffer,
+                                 sizeof(fixture.buffer)),
+            ART_CHUNK_ACCEPTED);
+
+    const ArtChunk changed =
+        art_chunk(77u, cases[i].width, cases[i].height, cases[i].format, 16u,
+                  payload + 16, 16u);
+    TEST_EQ(art_transfer_receive(&fixture.art, &changed, fixture.buffer,
+                                 sizeof(fixture.buffer)),
+            ART_CHUNK_ABORTED);
+    TEST_EQ(fixture.art.received_bytes, 0u);
+    TEST_FALSE(fixture.art.active);
+    /* An abort, never a refusal: the token is still worth retrying. */
+    TEST_FALSE(fixture.art.gave_up);
+  }
+}
+
+static void test_art_total_bytes_must_match_geometry(void) {
+  /* §12.2 makes the size a function of the geometry. A total that disagrees
+     means we could never know when the image was finished. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 3u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  ArtChunk chunk =
+      art_chunk(3u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+  chunk.total_bytes = 100u; /* not 8 * 8 */
+  TEST_EQ(art_transfer_receive(&fixture.art, &chunk, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  TEST_FALSE(fixture.art.active);
+
+  /* An unrenderable geometry aborts rather than being stored. */
+  const ArtChunk zero_width =
+      art_chunk(3u, 0, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &zero_width, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  const ArtChunk bad_format = art_chunk(3u, 8, 8, 9, 0u, payload, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &bad_format, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+
+  /* No data, or a zero-length chunk, cannot advance the transfer either. */
+  ArtChunk empty =
+      art_chunk(3u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 0u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &empty, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  empty = art_chunk(3u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, NULL, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &empty, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+}
+
+/* ------------------------------- §12.5: overrunning chunk is rejected */
+
+static void test_art_overrunning_chunk_rejected(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 55u);
+
+  uint8_t payload[128];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  TEST_EQ(art_payload_size(8, 8, ART_FORMAT_COLOR_8BIT), 64u);
+
+  const ArtChunk first =
+      art_chunk(55u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 48u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &first, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ACCEPTED);
+
+  /* 48 of 64 bytes are in; this chunk claims 32 more, which is 16 past the
+     end. Rejected outright — never clipped to the 16 that would have fitted,
+     because the remaining 16 bytes would then be somebody else's pixels. */
+  const ArtChunk overrun =
+      art_chunk(55u, 8, 8, ART_FORMAT_COLOR_8BIT, 48u, payload + 48, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &overrun, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  TEST_EQ(fixture.art.received_bytes, 0u);
+  TEST_FALSE(fixture.art.complete);
+
+  /* And the bytes past the end of the payload were never touched. */
+  for (size_t i = 64; i < sizeof(fixture.buffer); i++) {
+    if (fixture.buffer[i] != 0xA5u) {
+      TEST_EQ(fixture.buffer[i], 0xA5u);
+      break;
+    }
+  }
+  TEST_TRUE(true);
+
+  /* A single chunk that overruns from the very start is rejected the same
+     way, and a chunk that lands exactly on the end is not an overrun. */
+  art_fixture_init(&fixture, 56u);
+  const ArtChunk too_long =
+      art_chunk(56u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 65u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &too_long, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+
+  art_fixture_init(&fixture, 57u);
+  const ArtChunk exact =
+      art_chunk(57u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &exact, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+}
+
+/* ------------------------ §12.5: oversized payload -> ERROR_ART_TOO_LARGE */
+
+static void test_art_oversized_is_refused_not_truncated(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 8u);
+
+  uint8_t payload[256];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  /* 65x65 in 8-bit is 4225 bytes: 129 over the §12.3 budget. The buffer we
+     pass is deliberately big enough to hold it, so the only thing that can
+     refuse it is the protocol limit — not a short buffer. */
+  TEST_EQ(art_payload_size(65, 65, ART_FORMAT_COLOR_8BIT), 4225u);
+  TEST_TRUE(sizeof(fixture.buffer) > 4225u);
+  const ArtChunk huge =
+      art_chunk(8u, 65, 65, ART_FORMAT_COLOR_8BIT, 0u, payload, 128u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &huge, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_TOO_LARGE);
+
+  /* "Refused rather than truncated": not one byte was stored, and nothing is
+     in flight that a later chunk could complete. */
+  TEST_EQ(fixture.art.received_bytes, 0u);
+  TEST_EQ(fixture.art.total_bytes, 0u);
+  TEST_FALSE(fixture.art.active);
+  TEST_FALSE(fixture.art.complete);
+  for (size_t i = 0; i < sizeof(fixture.buffer); i++) {
+    if (fixture.buffer[i] != 0xA5u) {
+      TEST_EQ(fixture.buffer[i], 0xA5u);
+      break;
+    }
+  }
+  TEST_TRUE(true);
+
+  /* And it is not retried: the phone would answer with the same size, so a
+     retry is a guaranteed-useless radio round trip. */
+  TEST_TRUE(fixture.art.gave_up);
+  TEST_FALSE(art_transfer_request(&fixture.art));
+
+  /* Exactly at the limit is fine — the boundary is <=, not <. */
+  art_fixture_init(&fixture, 9u);
+  static uint8_t max_payload[ART_MAX_BYTES];
+  art_fill_pattern(max_payload, sizeof(max_payload), 0);
+  const ArtChunk at_limit = art_chunk(9u, 64, 64, ART_FORMAT_COLOR_8BIT, 0u,
+                                      max_payload, sizeof(max_payload));
+  TEST_EQ(at_limit.total_bytes, (uint32_t)ART_MAX_BYTES);
+  TEST_EQ(art_transfer_receive(&fixture.art, &at_limit, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+  TEST_MEM_EQ(fixture.buffer, max_payload, sizeof(max_payload));
+}
+
+static void test_art_oversized_total_is_refused(void) {
+  /* A sender whose ART_TOTAL_BYTES alone is over the budget is refused even
+     before the geometry is compared against it. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 11u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+
+  ArtChunk chunk =
+      art_chunk(11u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  chunk.total_bytes = (uint32_t)ART_MAX_BYTES + 1u;
+  TEST_EQ(art_transfer_receive(&fixture.art, &chunk, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_TOO_LARGE);
+  TEST_TRUE(fixture.art.gave_up);
+  TEST_EQ(fixture.art.received_bytes, 0u);
+}
+
+static void test_art_buffer_too_small_is_refused(void) {
+  /* main.c allocates the buffer from the size the first chunk implies, so a
+     buffer that cannot hold the payload means the malloc failed. Same answer
+     as an oversized image: refuse the whole thing rather than store part of
+     one. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 12u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  uint8_t tiny[16];
+  memset(tiny, 0x5Au, sizeof(tiny));
+
+  const ArtChunk chunk =
+      art_chunk(12u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &chunk, tiny, sizeof(tiny)),
+          ART_CHUNK_TOO_LARGE);
+  TEST_EQ(tiny[0], 0x5Au); /* nothing written */
+  TEST_FALSE(fixture.art.active);
+
+  /* No buffer at all is the same refusal, and is not a crash. */
+  art_fixture_init(&fixture, 13u);
+  const ArtChunk none =
+      art_chunk(13u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &none, NULL, 0),
+          ART_CHUNK_TOO_LARGE);
+}
+
+/* --------------------------------- §12.5: retry limit honoured per token */
+
+static void test_art_retry_limit_per_token(void) {
+  /* §12.3: "at most twice per token, then gives up until the token changes."
+     Two retries on top of the first attempt is three CMD_GET_ART messages,
+     and never a fourth. */
+  TEST_EQ(ART_MAX_RETRIES, 2);
+  TEST_EQ(ART_MAX_ATTEMPTS, 3);
+
+  static ArtFixture fixture;
+  art_transfer_init(&fixture.art);
+  memset(fixture.buffer, 0xA5, sizeof(fixture.buffer));
+
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 500u), ART_TOKEN_FETCH);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  const ArtChunk good =
+      art_chunk(500u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 16u);
+  const ArtChunk gap =
+      art_chunk(500u, 8, 8, ART_FORMAT_COLOR_8BIT, 48u, payload + 48, 16u);
+
+  /* Attempt 1, then retries 1 and 2, each broken by the same offset gap. */
+  for (int attempt = 1; attempt <= ART_MAX_ATTEMPTS; attempt++) {
+    TEST_TRUE(art_transfer_request(&fixture.art));
+    TEST_EQ(fixture.art.attempts, attempt);
+    TEST_EQ(art_transfer_receive(&fixture.art, &good, fixture.buffer,
+                                 sizeof(fixture.buffer)),
+            ART_CHUNK_ACCEPTED);
+    TEST_EQ(art_transfer_receive(&fixture.art, &gap, fixture.buffer,
+                                 sizeof(fixture.buffer)),
+            ART_CHUNK_ABORTED);
+  }
+
+  /* The budget is spent. Asking again is refused, and stays refused however
+     many times it is asked — a permanently failing image must not become a
+     permanent radio loop. */
+  TEST_FALSE(art_transfer_request(&fixture.art));
+  TEST_TRUE(fixture.art.gave_up);
+  for (int i = 0; i < 10; i++) {
+    TEST_FALSE(art_transfer_request(&fixture.art));
+  }
+  TEST_EQ(fixture.art.attempts, ART_MAX_ATTEMPTS);
+
+  /* Even a well-formed chunk for the abandoned token is now ignored. */
+  TEST_EQ(art_transfer_receive(&fixture.art, &good, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+
+  /* "...until the token changes." A new token is a new budget. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 501u), ART_TOKEN_FETCH);
+  TEST_FALSE(fixture.art.gave_up);
+  TEST_EQ(fixture.art.attempts, 0);
+  TEST_TRUE(art_transfer_request(&fixture.art));
+}
+
+static void test_art_retry_budget_survives_abort(void) {
+  /* An abort must not silently reset the counter — that is exactly how a
+     retry limit turns into an infinite loop. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 600u); /* attempt 1 spent */
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  const ArtChunk gap =
+      art_chunk(600u, 8, 8, ART_FORMAT_COLOR_8BIT, 32u, payload + 32, 16u);
+
+  TEST_EQ(art_transfer_receive(&fixture.art, &gap, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  TEST_EQ(fixture.art.attempts, 1);
+  TEST_TRUE(art_transfer_request(&fixture.art));
+  TEST_EQ(fixture.art.attempts, 2);
+  TEST_EQ(art_transfer_receive(&fixture.art, &gap, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ABORTED);
+  TEST_TRUE(art_transfer_request(&fixture.art));
+  TEST_EQ(fixture.art.attempts, 3);
+  TEST_FALSE(art_transfer_request(&fixture.art));
+}
+
+static void test_art_discard_stops_requesting(void) {
+  /* main.c calls this when a complete payload cannot be turned into a
+     GBitmap: the bytes are fine, we simply cannot draw them, so asking for
+     them again is pointless. */
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 700u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  const ArtChunk whole =
+      art_chunk(700u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &whole, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+
+  art_transfer_discard(&fixture.art);
+  TEST_FALSE(fixture.art.complete);
+  TEST_TRUE(fixture.art.gave_up);
+  TEST_FALSE(art_transfer_request(&fixture.art));
+  /* Still no refetch, and still the same token. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 700u),
+          ART_TOKEN_UNCHANGED);
+  art_transfer_discard(NULL); /* a NULL is a no-op, not a crash */
+  TEST_TRUE(true);
+}
+
+/* ------------------------------- §12.5: token unchanged -> no refetch */
+
+static void test_art_unchanged_token_never_refetches(void) {
+  static ArtFixture fixture;
+  art_transfer_init(&fixture.art);
+  memset(fixture.buffer, 0xA5, sizeof(fixture.buffer));
+
+  /* No token, and a STATUS that still says no token: nothing to do. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 0u), ART_TOKEN_UNCHANGED);
+  TEST_FALSE(art_transfer_request(&fixture.art));
+
+  /* First real token: fetch. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 900u), ART_TOKEN_FETCH);
+  TEST_TRUE(art_transfer_request(&fixture.art));
+
+  /* §12.1 step 2: "it never re-fetches an image it already has, including
+     across a pause or a volume change" — which on the wire is a stream of
+     STATUS messages all carrying the same token. */
+  for (int i = 0; i < 20; i++) {
+    TEST_EQ(art_transfer_on_status_token(&fixture.art, 900u),
+            ART_TOKEN_UNCHANGED);
+  }
+  TEST_EQ(fixture.art.attempts, 1);
+
+  /* Not even once the image is complete. */
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  const ArtChunk whole =
+      art_chunk(900u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &whole, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 900u),
+          ART_TOKEN_UNCHANGED);
+  TEST_FALSE(art_transfer_request(&fixture.art));
+  TEST_EQ(fixture.art.attempts, 1);
+
+  /* A NULL transfer answers UNCHANGED rather than dereferencing. */
+  TEST_EQ(art_transfer_on_status_token(NULL, 900u), ART_TOKEN_UNCHANGED);
+  TEST_FALSE(art_transfer_request(NULL));
+}
+
+static void test_art_token_change_and_clear(void) {
+  static ArtFixture fixture;
+  art_fixture_init(&fixture, 1000u);
+
+  uint8_t payload[64];
+  art_fill_pattern(payload, sizeof(payload), 0);
+  const ArtChunk whole =
+      art_chunk(1000u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 64u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &whole, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_COMPLETE);
+
+  /* A new track: fetch, and the previous image is no longer held. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 1001u), ART_TOKEN_FETCH);
+  TEST_EQ(fixture.art.token, 1001u);
+  TEST_FALSE(fixture.art.complete);
+  TEST_EQ(fixture.art.attempts, 0);
+  TEST_EQ(fixture.art.total_bytes, 0u);
+
+  /* A chunk for the token we just left is now the stale one. */
+  TEST_EQ(art_transfer_receive(&fixture.art, &whole, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_DROPPED);
+
+  /* §12.1: token 0 means the media has no artwork. Clear everything. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 0u), ART_TOKEN_CLEARED);
+  TEST_EQ(fixture.art.token, 0u);
+  TEST_FALSE(fixture.art.complete);
+  TEST_FALSE(fixture.art.active);
+  TEST_FALSE(art_transfer_request(&fixture.art));
+
+  /* And a second 0 is not a second clear — nothing changed. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 0u), ART_TOKEN_UNCHANGED);
+
+  /* A mid-transfer token change abandons the partial buffer. */
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 1002u), ART_TOKEN_FETCH);
+  TEST_TRUE(art_transfer_request(&fixture.art));
+  const ArtChunk partial =
+      art_chunk(1002u, 8, 8, ART_FORMAT_COLOR_8BIT, 0u, payload, 32u);
+  TEST_EQ(art_transfer_receive(&fixture.art, &partial, fixture.buffer,
+                               sizeof(fixture.buffer)),
+          ART_CHUNK_ACCEPTED);
+  TEST_TRUE(fixture.art.active);
+  TEST_EQ(art_transfer_on_status_token(&fixture.art, 1003u), ART_TOKEN_FETCH);
+  TEST_FALSE(fixture.art.active);
+  TEST_EQ(fixture.art.received_bytes, 0u);
+}
+
+static void test_art_transfer_init_is_idle(void) {
+  ArtTransfer art;
+  memset(&art, 0x5A, sizeof(art));
+  art_transfer_init(&art);
+  TEST_EQ(art.token, 0u);
+  TEST_EQ(art.total_bytes, 0u);
+  TEST_EQ(art.received_bytes, 0u);
+  TEST_EQ(art.width, 0);
+  TEST_EQ(art.height, 0);
+  TEST_EQ(art.format, ART_FORMAT_NONE);
+  TEST_EQ(art.attempts, 0);
+  TEST_FALSE(art.active);
+  TEST_FALSE(art.complete);
+  TEST_FALSE(art.gave_up);
+  art_transfer_init(NULL); /* not a crash */
+  TEST_TRUE(true);
+}
+
+/* ------------------- §12.5: every §5.3 state renders with no artwork */
+
+static void test_art_every_state_renders_without_artwork(void) {
+  /* §12.3: "artwork is decorative. Every state in §5.3 must render correctly
+     with no image." The status line is the whole of what §5.3 specifies, and
+     it is computed from CastState alone — no ArtTransfer, no GBitmap, no
+     token is an input to it. This test pins that: with an ArtTransfer that
+     has no image and never will, every §5.3 state still produces its own
+     non-empty line, and the art state cannot reach it to change one. */
+  ArtTransfer art;
+  art_transfer_init(&art);
+  TEST_FALSE(art.complete);
+
+  CastState state;
+  cast_state_init(&state);
+
+  /* Disconnected. */
+  TEST_STR_EQ(protocol_status_line(&state), LINE_NO_SESSION);
+
+  /* Connected, every playback state this revision models. */
+  state.connected = true;
+  static const struct {
+    uint8_t playback_state;
+    const char *line;
+  } playback[] = {
+      {PLAYBACK_IDLE, LINE_NO_MEDIA},
+      {PLAYBACK_PLAYING, "Playing"},
+      {PLAYBACK_PAUSED, "Paused"},
+      {PLAYBACK_BUFFERING, "Buffering"},
+      {PLAYBACK_UNKNOWN, "Unknown state"},
+  };
+  for (size_t i = 0; i < sizeof(playback) / sizeof(playback[0]); i++) {
+    state.playback_state = playback[i].playback_state;
+    TEST_STR_EQ(protocol_status_line(&state), playback[i].line);
+  }
+
+  /* Every error code, including the one §12.4 added, with and without text.
+     An error line must never be crowded out by artwork, which on the watch
+     is enforced by not drawing the art in an error state at all — here the
+     assertion available to a pure test is that the line is still whole. */
+  for (uint8_t code = ERROR_VERSION_MISMATCH; code <= ERROR_ART_TOO_LARGE;
+       code++) {
+    state.error_code = code;
+    state.error_text[0] = '\0';
+    const char *fallback = protocol_status_line(&state);
+    TEST_TRUE(fallback != NULL);
+    TEST_TRUE(fallback[0] != '\0');
+
+    protocol_copy_utf8(state.error_text, sizeof(state.error_text),
+                       "Cast device went away");
+    TEST_STR_EQ(protocol_status_line(&state), "Cast device went away");
+  }
+
+  /* And the volume line, which shares the screen with the art, is likewise a
+     pure function of CastState. */
+  state.error_code = ERROR_NONE;
+  state.error_text[0] = '\0';
+  state.volume_percent = 40;
+  char volume[24];
+  protocol_volume_line(&state, volume, sizeof(volume));
+  TEST_STR_EQ(volume, "Volume 40%");
+}
+
 /* -------------------------------------------------------------------- main */
 
 int main(void) {
@@ -971,6 +1884,31 @@ int main(void) {
   TEST_RUN(test_volume_line_edge_cases);
   TEST_RUN(test_next_request_id);
   TEST_RUN(test_request_id_never_zero);
+
+  /* protocol.md §12 — album art. */
+  TEST_RUN(test_art_transfer_init_is_idle);
+  TEST_RUN(test_art_payload_size_both_formats);
+  TEST_RUN(test_art_clamp_edge);
+  TEST_RUN(test_art_reverse_bits);
+  TEST_RUN(test_art_assembles_in_order);
+  TEST_RUN(test_art_single_chunk_transfer);
+  TEST_RUN(test_art_stale_token_chunk_dropped);
+  TEST_RUN(test_art_chunk_before_any_request_dropped);
+  TEST_RUN(test_art_offset_gap_aborts);
+  TEST_RUN(test_art_backwards_offset_aborts);
+  TEST_RUN(test_art_first_chunk_must_start_at_zero);
+  TEST_RUN(test_art_geometry_change_aborts);
+  TEST_RUN(test_art_total_bytes_must_match_geometry);
+  TEST_RUN(test_art_overrunning_chunk_rejected);
+  TEST_RUN(test_art_oversized_is_refused_not_truncated);
+  TEST_RUN(test_art_oversized_total_is_refused);
+  TEST_RUN(test_art_buffer_too_small_is_refused);
+  TEST_RUN(test_art_retry_limit_per_token);
+  TEST_RUN(test_art_retry_budget_survives_abort);
+  TEST_RUN(test_art_discard_stops_requesting);
+  TEST_RUN(test_art_unchanged_token_never_refetches);
+  TEST_RUN(test_art_token_change_and_clear);
+  TEST_RUN(test_art_every_state_renders_without_artwork);
 
   return TEST_REPORT();
 }

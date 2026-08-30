@@ -58,11 +58,20 @@ class PebbleListenerService : BasePebbleListenerService() {
      */
     private val router by lazy { CommandRouter(controller) }
 
+    /**
+     * Serves `CMD_GET_ART` (protocol.md §12) on the service's own scope, so a multi-message
+     * image transfer never delays the ack for the message that asked for it.
+     */
+    private val artTransfer by lazy { ArtTransfer(controller, publisher, coroutineScope) }
+
     override fun onDestroy() {
         // The link is gone, so the push service has nothing left to push to. Stopping it here
         // as well as in onAppClosed covers the path where the host app unbinds without ever
         // telling us the watch app closed.
         StatusPushService.stop(applicationContext)
+        // Chunks for a watch that is no longer reachable are pure waste, and the cached bitmap
+        // is the largest thing this service holds.
+        artTransfer.stop()
         WatchLink.clear()
         super.onDestroy()
     }
@@ -87,17 +96,25 @@ class PebbleListenerService : BasePebbleListenerService() {
         // (protocol.md §6.6). A malformed message is answered, never fatal.
         val fields = reduce(data)
 
-        // `CommandRouter.handle` never throws (protocol.md §11) and always returns a
-        // complete STATUS field map (§6.4), so there is no failure path to handle here.
+        // `CommandRouter.handleMessage` never throws (protocol.md §11) and always returns a
+        // complete STATUS field map (§6.4), so there is no failure path to handle here. It is
+        // `handle` plus the one thing the router cannot do itself: a well-formed CMD_GET_ART
+        // comes back with an ArtRequest attached (§12.1), because fetching an image needs an
+        // HTTP client and the Cast metadata, neither of which belongs in a pure module.
         //
         // Running it on the main thread does two jobs at once: the Cast SDK calls inside
-        // CastController want the main thread, and because `handle` is a single
+        // CastController want the main thread, and because `handleMessage` is a single
         // non-suspending call it runs to completion within one dispatch. That is what
         // serializes commands (README_ARCH.md §8) and satisfies RequestDeduplicator's
         // "callers serialize" contract (protocol.md §8) without a lock.
-        val reply = withContext(Dispatchers.Main.immediate) { router.handle(fields) }
+        val reply = withContext(Dispatchers.Main.immediate) { router.handleMessage(fields) }
 
-        publisher.send(watch, reply)
+        publisher.send(watch, reply.fields)
+
+        // §12.1 step 4: the STATUS goes first, then the chunks. Started, not awaited — a
+        // transfer is a network fetch plus a run of Bluetooth sends, and the host app is
+        // waiting on this method for its ack.
+        reply.artRequest?.let { artTransfer.start(it, watch) }
 
         // Acked because the message was received and answered. Whether the Cast receiver
         // liked the command is carried in the STATUS/ERROR fields, not in the transport ack.
@@ -134,6 +151,9 @@ class PebbleListenerService : BasePebbleListenerService() {
         // notification and a registered Cast listener that outlive the watch app are a battery
         // complaint. The next onAppOpened brings both back.
         StatusPushService.stop(applicationContext)
+        // Same reasoning for an art transfer: the app that asked for the image is gone, so the
+        // rest of its chunks would be discarded on arrival (protocol.md §12.3).
+        artTransfer.stop()
     }
 
     /**

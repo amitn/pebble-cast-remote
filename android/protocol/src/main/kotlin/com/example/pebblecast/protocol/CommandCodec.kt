@@ -5,12 +5,19 @@ package com.example.pebblecast.protocol
  *
  * [requestId] is a `uint32` widened into a `Long`, so it is always in `0..4294967295` and never
  * negative. [argument] is the `int32` ARGUMENT key, 0 when the watch omitted it.
+ *
+ * [artFormat] and [artToken] are the two extra keys `CMD_GET_ART` carries (§12.1). They default
+ * to 0 — "absent" — so every other command decodes exactly as it did before this revision, and a
+ * caller that predates album art keeps compiling. For `CMD_GET_ART` the triple the router needs
+ * is ([argument] = requested max edge, [artFormat], [artToken]); see [ArtRequest].
  */
 data class CommandMessage(
     val version: Int,
     val requestId: Long,
     val command: Int,
     val argument: Int,
+    val artFormat: Int = 0,
+    val artToken: Long = 0L,
 )
 
 /** Why a decode failed, mapped to an `ERROR_*` code (protocol.md §8). */
@@ -40,6 +47,10 @@ sealed interface DecodeResult {
  *    watch → phone command. A missing or wrong-typed one of those is
  *    [Protocol.ERROR_MALFORMED] (§6.6) — never fatal, always answered.
  *  * ARGUMENT is optional; absent means 0 (§1). Present but wrong-typed is still malformed.
+ *  * ART_FORMAT and ART_TOKEN follow the same rule: absent means 0, present-but-wrong-typed is
+ *    [Protocol.ERROR_MALFORMED] (§6.6). They are decoded for every command, not just
+ *    `CMD_GET_ART`, because §1 makes them ordinary optional keys and a receiver must tolerate
+ *    their absence rather than branch on the command code to decide whether to look.
  *  * Unknown keys are ignored (§1).
  *  * A version *mismatch* is NOT a decode failure. Decoding reports the version it found and
  *    [CommandRouter] compares it, because a mismatch has its own error code and still gets a
@@ -81,6 +92,20 @@ object CommandCodec {
                 ?: return DecodeResult.Invalid(Protocol.ERROR_MALFORMED, "Bad argument")
         }
 
+        val artFormat: Long = if (fields[Protocol.KEY_ART_FORMAT] == null) {
+            0L
+        } else {
+            fields.integerOrNull(Protocol.KEY_ART_FORMAT)
+                ?: return DecodeResult.Invalid(Protocol.ERROR_MALFORMED, "Bad art format")
+        }
+
+        val artToken: Long = if (fields[Protocol.KEY_ART_TOKEN] == null) {
+            0L
+        } else {
+            fields.integerOrNull(Protocol.KEY_ART_TOKEN)
+                ?: return DecodeResult.Invalid(Protocol.ERROR_MALFORMED, "Bad art token")
+        }
+
         return DecodeResult.Ok(
             CommandMessage(
                 version = version.toInt(),
@@ -91,6 +116,12 @@ object CommandCodec {
                 command = command.toInt(),
                 // ARGUMENT is an int32; saturate rather than wrap if something wider arrives.
                 argument = argument.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt(),
+                // ART_FORMAT is a uint8: a value outside 0..255 is not a format this or any
+                // revision defines, so it is carried through as-is and rejected downstream as
+                // ERROR_UNSUPPORTED rather than silently wrapped into a legal-looking 1 or 2.
+                artFormat = artFormat.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt(),
+                // ART_TOKEN is a uint32, like REQUEST_ID, and masks the same way.
+                artToken = artToken and UINT32_MASK,
             )
         )
     }

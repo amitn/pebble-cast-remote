@@ -20,6 +20,13 @@ data class CastSnapshot(
     val durationSeconds: Long,
     val errorCode: Int = Protocol.ERROR_NONE,
     val errorText: String = "",
+    /**
+     * protocol.md §12.1 — a non-zero id for the artwork of the current media, `0` when there is
+     * none. It changes if and only if the image changes, which is the whole of the watch's
+     * "do I already have this?" test: the watch never re-fetches across a pause or a volume
+     * change. Defaulted so a caller with no artwork story says nothing and means `0`.
+     */
+    val artToken: Long = 0L,
 )
 
 /**
@@ -57,6 +64,9 @@ object StatusCodec {
         Protocol.KEY_DEVICE_NAME to truncateUtf8(snapshot.deviceName, Protocol.DEVICE_NAME_MAX_BYTES - 1),
         Protocol.KEY_ERROR_CODE to snapshot.errorCode,
         Protocol.KEY_ERROR_TEXT to truncateUtf8(snapshot.errorText, Protocol.ERROR_TEXT_MAX_BYTES - 1),
+        // §12.1 — every STATUS carries the token, because that is what the watch compares
+        // against the artwork it is already holding. 0 means "no artwork".
+        Protocol.KEY_ART_TOKEN to clampUInt32(snapshot.artToken),
     )
 
     /**

@@ -41,8 +41,15 @@ receiver must tolerate its absence.
 | 17 | `DEVICE_NAME` | phone → watch | string | UTF-8, ≤ 32 bytes incl. NUL |
 | 20 | `ERROR_CODE` | phone → watch | `uint8` | See §5 |
 | 21 | `ERROR_TEXT` | phone → watch | string | UTF-8, ≤ 48 bytes incl. NUL |
+| 18 | `ART_TOKEN` | both | `uint32` | Identifies the current artwork; `0` = none. See §12 |
+| 22 | `ART_TOTAL_BYTES` | phone → watch | `uint32` | Size of the whole image payload |
+| 23 | `ART_OFFSET` | phone → watch | `uint32` | Byte offset of this chunk |
+| 24 | `ART_DATA` | phone → watch | bytes | Chunk payload |
+| 25 | `ART_WIDTH` | phone → watch | `uint8` | Pixels |
+| 26 | `ART_HEIGHT` | phone → watch | `uint8` | Pixels |
+| 27 | `ART_FORMAT` | both | `uint8` | `1` = 8-bit colour, `2` = 1-bit. See §12.2 |
 
-Keys 5–9, 18–19, and 22+ are reserved. A receiver **ignores** unknown keys.
+Keys 5–9, 19, and 28+ are reserved. A receiver **ignores** unknown keys.
 
 ## 2. Message types
 
@@ -52,6 +59,7 @@ Keys 5–9, 18–19, and 22+ are reserved. A receiver **ignores** unknown keys.
 | 2 | `STATUS` | phone → watch |
 | 3 | `ACK` | phone → watch |
 | 4 | `ERROR` | phone → watch |
+| 5 | `ART_CHUNK` | phone → watch |
 
 An `ERROR` is always followed by a fresh `STATUS`, so the watch never sits on an error
 screen with no way back.
@@ -65,6 +73,7 @@ screen with no way back.
 | 3 | `CMD_VOLUME_DELTA` | signed percentage points | Sender emits ±5; receiver clamps to `[-20, +20]` |
 | 4 | `CMD_TOGGLE_MUTE` | — | |
 | 5 | `CMD_SEEK_DELTA` | signed seconds | Sender emits ±30; receiver clamps to `[-300, +300]` |
+| 6 | `CMD_GET_ART` | max edge in pixels | Requests artwork for `ART_TOKEN`. See §12 |
 
 Unknown command codes → `ERROR_UNSUPPORTED`. Never crash, never guess.
 
@@ -358,3 +367,92 @@ class CommandRouter(
 
 `CastController` in the app module is then a thin `CastCommands` implementation with no
 branching worth testing on a device.
+
+## 12. Album art
+
+Artwork is **pulled by the watch, never pushed**. The watch decides when to spend memory and
+radio time on an image, and a phone with the watch app closed sends nothing. This is the only
+part of the protocol that transfers more than one message worth of data, so it is also the
+only part with a retry and abort story.
+
+### 12.1 Flow
+
+1. Every `STATUS` carries `ART_TOKEN`: a non-zero id for the artwork of the current media, or
+   `0` when there is none. The token changes if and only if the image changes.
+2. The watch compares it with the token it already holds. Equal, or `0` → nothing to do; it
+   never re-fetches an image it already has, including across a pause or a volume change.
+3. Otherwise the watch sends `CMD_GET_ART` with:
+   - `ARGUMENT` = the longest edge in pixels it wants (`1..64`), so a 200×228 Emery can ask
+     for more than a 144×168 Basalt without the phone knowing anything about platforms;
+   - `ART_FORMAT` = the format it can render (§12.2);
+   - `ART_TOKEN` = the token it is asking for.
+4. The phone answers with a run of `ART_CHUNK` messages, each carrying `ART_TOKEN`,
+   `ART_TOTAL_BYTES`, `ART_WIDTH`, `ART_HEIGHT`, `ART_FORMAT`, `ART_OFFSET` and `ART_DATA`.
+   Chunks are sent in ascending offset order, one in flight at a time.
+5. When the watch has `ART_TOTAL_BYTES` contiguous bytes it renders them and keeps the token.
+
+### 12.2 Wire format
+
+Raw pixels, tightly packed, no compression and no PNG. This is deliberate: it costs bytes but
+removes the decoder from the failure surface, and the exact payload size is known before the
+first chunk (`width × height` or `height × ceil(width / 8)`), so the watch can refuse an
+allocation it cannot afford *before* allocating anything.
+
+| `ART_FORMAT` | Layout |
+|---:|---|
+| 1 | One byte per pixel, row-major, no row padding. The byte is a Pebble `GColor8`: `a:2 r:2 g:2 b:2`, so an opaque pixel is `0xC0 \| (r << 4) \| (g << 2) \| b` with each channel quantised to `0..3`. |
+| 2 | One bit per pixel, row-major, MSB first, **each row padded to a whole byte**. `1` = white. |
+
+Rows on the wire are packed to the byte; the watch copies row by row into whatever stride its
+`GBitmap` actually has. Never assume the two match.
+
+Format 1 targets colour platforms, format 2 targets Aplite and Diorite. The phone does not
+decide — it renders whatever the watch asked for.
+
+### 12.3 Rules
+
+- `ART_MAX_EDGE` is 64 and `ART_MAX_BYTES` is 4096. A request above the edge limit is clamped;
+  a payload that would exceed `ART_MAX_BYTES` is refused with `ERROR_ART_TOO_LARGE` rather
+  than truncated, because a truncated image is worse than no image.
+- **A chunk whose `ART_TOKEN` is not the token the watch is currently assembling is dropped.**
+  This is what makes a track change during a transfer safe.
+- A gap in `ART_OFFSET`, a chunk that would overrun `ART_TOTAL_BYTES`, or a change of
+  `ART_TOTAL_BYTES`/`ART_WIDTH`/`ART_HEIGHT` mid-transfer aborts the transfer and frees the
+  buffer. The watch may retry `CMD_GET_ART` at most twice per token, then gives up until the
+  token changes — a permanently failing image must not become a permanent radio loop.
+- Artwork is decorative. Every state in §5.3 must render correctly with no image, and a failed
+  transfer is never an error the user sees — it just leaves the artwork blank.
+- The transfer is not deduplicated by `REQUEST_ID`: `CMD_GET_ART` is idempotent, like
+  `CMD_GET_STATUS`, and a retry must be answered rather than suppressed.
+- `app_message_open` must be sized for **one chunk plus headroom, not for the maximum**. The
+  inbox is allocated from the app's heap, and on Aplite the firmware maximum is a large
+  fraction of everything the app has — spending it on a buffer that only ever holds a ~450
+  byte message is how an art feature turns into an out-of-memory bug in unrelated code. The
+  watch asks for `min(app_message_inbox_size_maximum(), ART_INBOX_BYTES)` where
+  `ART_INBOX_BYTES` is 2048, roughly four times the largest message either side sends today.
+- The phone must not assume a specific inbox size. It has no way to read one — PebbleKit
+  exposes no negotiated value and this protocol has no key to report it — so it sizes chunks
+  against a 512-byte floor. If art transfer proves too slow on hardware, the fix is a key
+  letting the watch advertise its inbox, not a larger constant on either side.
+
+### 12.4 New error code
+
+| Value | Name | Meaning |
+|---:|---|---|
+| 7 | `ERROR_ART_TOO_LARGE` | Requested artwork exceeds `ART_MAX_BYTES` at the requested size |
+
+### 12.5 Required coverage
+
+| Case | C | Kotlin |
+|---|:-:|:-:|
+| Quantising 8-bit RGB to `GColor8` incl. both extremes | | ✓ |
+| 1-bit packing, MSB first, rows padded to a byte | | ✓ |
+| Payload size computed correctly for both formats | ✓ | ✓ |
+| Edge clamped to `ART_MAX_EDGE`, aspect ratio preserved | | ✓ |
+| Oversized payload → `ERROR_ART_TOO_LARGE`, not truncation | ✓ | ✓ |
+| Chunk with a stale token is dropped | ✓ | |
+| Offset gap aborts and frees the buffer | ✓ | |
+| Overrunning chunk is rejected | ✓ | |
+| Retry limit is honoured per token | ✓ | |
+| Token unchanged → no refetch | ✓ | |
+| Every §5.3 state renders with no artwork | ✓ | |

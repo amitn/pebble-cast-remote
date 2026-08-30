@@ -33,9 +33,12 @@ Nothing has run on a device or an emulator. Every runtime claim in this file is 
 | File | Job |
 |---|---|
 | `CastOptionsProvider.kt` | Cast config: Default Media Receiver, reconnection on. Found by name from the manifest. |
-| `CastController.kt` | The **only** class that touches the Cast control surface. Implements `CastCommands` (protocol.md §11) and adds `loadMedia` (§10). |
-| `PebbleListenerService.kt` | The exported bound service. UUID check, dictionary → `Map<Int, Any?>`, `CommandRouter.handle`, send the reply. Glue only. Also hosts `WatchLink`. |
-| `StatusPublisher.kt` | `Map<Int, Any>` → PebbleKit dictionary items → the wire. Owns the key→wire-type table from protocol.md §1. |
+| `CastController.kt` | The **only** class that touches the Cast control surface. Implements `CastCommands` (protocol.md §11), adds `loadMedia` (§10), and derives `ART_TOKEN` from the artwork URL (§12.1). |
+| `PebbleListenerService.kt` | The exported bound service. UUID check, dictionary → `Map<Int, Any?>`, `CommandRouter.handleMessage`, send the reply, then start any art transfer it asked for. Glue only. Also hosts `WatchLink`. |
+| `StatusPublisher.kt` | `Map<Int, Any>` → PebbleKit dictionary items → the wire. Owns the key→wire-type table from protocol.md §1, and measures a message's encoded size so `ArtTransfer` can size a chunk. |
+| `ArtTransfer.kt` | One `CMD_GET_ART`, start to finish: current-token check, fetch, `ArtCodec.encode`, `ArtCodec.chunk`, send one chunk at a time (§12). Ordering only — no protocol decisions. |
+| `ArtFetcher.kt` | HTTPS-only, time-bounded, size-bounded download and decode of one artwork URL, cached by token. Pure I/O; knows nothing about the wire format. |
+| `BitmapArtSource.kt` | Three lines of adapter from an Android `Bitmap` to the protocol module's `ArtSource`. |
 | `CastSessionObserver.kt` | `SessionManagerListener` + `RemoteMediaClient.Callback`, with the coalescing/rate-limit policy from §9. Owned by `StatusPushService` and by nothing else. |
 | `StatusPushService.kt` | Foreground service that owns the observer, so status pushes survive the phone UI being closed. Runs only while the watch app is open. |
 | `CastAvailability.kt` | The one Play-services probe. Both the UI and the service gate every Cast entry point on it. |
@@ -46,6 +49,89 @@ dispatch, error mapping and the "always a complete STATUS" rule are `CommandRout
 they are unit-tested there against a fake `CastCommands` on a plain JDK (113 tests, green).
 That is why this module has no tests worth writing — if you are about to add an `if` about a
 command code to `PebbleListenerService`, it belongs in the router instead.
+
+## Album art (protocol.md §12)
+
+Artwork is **pulled by the watch**, so nothing here runs unless a `CMD_GET_ART` arrives.
+`CommandRouter.handleMessage` answers that with an ordinary STATUS and hands back an
+`ArtRequest` — edge already clamped to `ART_MAX_EDGE`, format already validated — and
+`ArtTransfer` does the rest on the listener service's own coroutine scope, never on the thread
+that delivered the message — and never on the main thread either, because that scope turns out
+to be a `MainScope()` (see the javap section).
+
+The split is the same one the rest of the module uses. `ArtCodec`, in `android/protocol/`,
+owns every decision: the rendered size, the box-average downscale, the `GColor8` quantisation,
+the 1-bit packing, the refusal of an oversized payload, and where the chunk boundaries fall.
+This module contributes the two things a pure-JVM module cannot have — an HTTP client and a
+`Bitmap` — plus the ordering.
+
+### The token
+
+`CastSnapshot.artToken` is a 32-bit FNV-1a hash of the artwork URL, never zero, `0` when there
+is no artwork. It is a hash and not a counter because §12.1 makes it the watch's entire "do I
+already have this?" test: **the same image must produce the same number every time**, including
+across the several snapshots a single track produces and across a process restart. It reads
+nothing but the URL, so a pause, a volume nudge, a seek and a position tick all leave it alone
+— a token that moved with playback would put a fresh multi-message transfer on the link every
+few seconds. `String.hashCode` was rejected for it: a weak 31× polynomial collides readily on
+strings sharing a long prefix, which is what two cover-art URLs from one CDN are.
+
+A non-HTTPS artwork URL is reported as **no artwork** (token `0`) rather than as artwork this
+app will refuse to fetch. Otherwise the watch would spend `CMD_GET_ART` and its two retries
+(§12.3) on an image that can never arrive.
+
+### Treating the URL as hostile
+
+An artwork URL is attacker-influenced in the general case — it comes from whatever loaded the
+media, not from this app. `ArtFetcher` therefore fails closed on every axis:
+
+| Bound | Value | Why that one |
+|---|---|---|
+| Scheme | HTTPS only | Checked on the parsed `URL` before a socket exists. `HttpURLConnection` never follows a cross-protocol redirect, so an `https` → `http` downgrade fails instead of going in the clear. |
+| Connect / read timeout | 5 s each | Per socket operation. Nobody is waiting on a decorative image. |
+| Whole-fetch timeout | 12 s | Covers what the per-socket timeouts do not: a server that holds the connection open and trickles bytes. |
+| Download size | 2 MiB | Checked against `Content-Length` when present *and* enforced in the read loop, because a declared length is a claim. Over the cap the body is discarded, never truncated. |
+| Decoded size | 16 Mpx | A separate cap. A highly compressible PNG is small on the wire and enormous in memory, so the header is decoded first (`inJustDecodeBounds`) and the dimensions are checked before any pixels are allocated. |
+| Subsampling | ~256 px longest edge | `inSampleSize`, so a 3000×3000 cover never becomes a 36 MB bitmap. Well above the 64-pixel `ART_MAX_EDGE` so `ArtCodec`'s box average still has pixels to average. |
+
+Nothing logs the URL, the host, or an exception *message* that might quote either — only
+exception type names and short reasons (README_ARCH.md §13). Every failure is silent to the
+user: artwork is decorative (§12.3), so a failed transfer sends no chunks and no `ERROR`, and
+the watch renders a blank image. There is deliberately no path here that produces a
+user-visible error for a picture.
+
+The last decoded bitmap is cached by token, so the two retries §12.3 allows are answered from
+memory. Exactly one entry: the current artwork is the only thing anyone can ask for.
+
+### Sizing a chunk
+
+`ART_CHUNK` carries nine keys besides the data, and what those cost on the wire is PebbleKit's
+business, not this module's. So the overhead is **measured, not estimated**: `ArtTransfer`
+builds a real chunk of the real payload with a one-byte `ART_DATA`, asks
+`StatusPublisher.encodedSize` how large it encodes, and subtracts that byte. That leaves one
+unknown — how much room the watch has — and it genuinely is unknown from here; see open item
+10.
+
+The arithmetic, for reference (the per-item sizes are `javap -c` on the api jar:
+`UInt8.getSize()` returns 1, `UInt32.getSize()` returns 4, `Bytes.getSize()` returns the array
+length): five `uint8` keys and four `uint32` keys are 21 bytes of values, ten tuple headers are
+70, the dictionary's own count byte is 1 — so an `ART_CHUNK` envelope is **92 bytes**, leaving
+356 for data out of 512 less the framing headroom. A full 64×64 8-bit image is then twelve
+messages. If that arithmetic ever stops matching what the code computes, it is the code that is
+right: it measures, this paragraph does not.
+
+### Aborting
+
+A transfer stops the moment its token is no longer current. The token is re-read before **every
+chunk**, not once at the top, and a new `CMD_GET_ART` cancels whatever is in flight;
+`onAppClosed` and `onDestroy` cancel it too. §12.3 already makes a stale chunk harmless — the
+watch drops anything whose `ART_TOKEN` is not what it is assembling — but harmless is not free:
+finishing a run of chunks for a track that has already changed spends the radio on bytes that
+will be discarded and delays the image the watch actually wants.
+
+Chunks go out in ascending offset order with **one in flight at a time**: `StatusPublisher.send`
+suspends until PebbleKit reports a per-watch `TransmissionResult`, so awaiting each send *is*
+the flow control.
 
 ## Background status pushes
 
@@ -186,6 +272,54 @@ shows all four overloads: `seek(long)`, `seek(MediaSeekOptions)`, `seek(long, in
 `SessionManagerListener` has exactly the nine implemented methods, and
 `RemoteMediaClient.Callback` is an abstract class with the four overridden names.
 
+### Album art — the §12 API, checked the same way
+
+Both halves of the artwork path were verified with `javap` against the resolved artifacts
+before a line of it was written.
+
+**Cast (`play-services-cast:21.2.0`, pulled in by the framework AAR)** — the artwork accessors
+are exactly as assumed:
+
+```
+public class com.google.android.gms.cast.MediaMetadata ...
+  public java.util.List<com.google.android.gms.common.images.WebImage> getImages();
+
+public final class com.google.android.gms.common.images.WebImage ...   // from play-services-base 18.0.1
+  public android.net.Uri getUrl();
+  public int getWidth();
+  public int getHeight();
+```
+
+Two details worth knowing. There is **no `hasImages()`** — an empty list is the "no artwork"
+signal, so `firstOrNull()` is the check. And `getImages()` is a Java method, so Kotlin sees a
+platform type: the list itself is treated as nullable at the call site rather than trusted.
+`MediaInfo` has no images of its own; artwork hangs off `MediaMetadata` only.
+
+**PebbleKit (`io.rebble.pebblekit2:common:1.3.0`)** — two finds that changed the design:
+
+* `PebbleDictionaryItem.Bytes(byte[])` exists with `getValue(): byte[]`, which is what
+  `ART_DATA` needs. It is the only binary key in the protocol.
+* `io.rebble.pebblekit2.common.util.DictionarySizeKt` declares
+  `PEBBLE_DICTIONARY_TUPLE_HEADER_SIZE = 7` and an extension
+  `Map<UInt, PebbleDictionaryItem>.sizeInBytes()`, whose bytecode reads
+  `1 + Σ(7 + item.size)` — the one-byte tuple count plus each entry's 4-byte key, 1-byte type
+  and 2-byte length. `StatusPublisher.encodedSize` calls it rather than re-deriving a number
+  the library already owns.
+
+A third find, from `javap -c` on `BasePebbleListenerService`: its `coroutineScope` is a
+**`MainScope()`**, assigned in the constructor. Everything launched on it therefore starts on
+`Dispatchers.Main`, which is fine for a snapshot read (the Cast SDK wants that thread anyway)
+and is not fine for copying a bitmap's pixels and box-averaging them down to 64×64.
+`ArtTransfer` moves the encode to `Dispatchers.Default` explicitly. This was not obvious from
+the type — a scope says nothing about its dispatcher — and it is the kind of thing that shows
+up as jank rather than as a failure.
+
+What is **not** there is a size *budget*. `PebbleSender` exposes only `sendDataToPebble`,
+`startAppOnTheWatch`, `stopAppOnTheWatch`, `insertTimelinePin` and `deleteTimelinePin`, and
+`PebbleInfoRetriever` reports only a watch's id, name, platform, revision and firmware version.
+Nothing negotiates or reports an inbox size, and protocol.md defines no key for the watch to
+report one. That is open item 10.
+
 ## Still open
 
 1. **`compilerVersion` is experimental.** If a future AGP breaks the `@file:OptIn` in
@@ -241,6 +375,32 @@ shows all four overloads: `seek(long)`, `seek(MediaSeekOptions)`, `seek(long, in
    adding a JVM test framework here (which the module has deliberately avoided) or lifting the
    three-argument clamp into the protocol module as a pure function the router does not call.
    Prefer the second if it is ever worth doing. Until then, items 22-24 below are the real check.
+
+10. **The AppMessage inbox budget is not negotiable from this side.** protocol.md §12.3 says the
+    phone "must not assume a fixed inbox", but there is nothing here to assume *from*: PebbleKit
+    1.3.0 exposes no size on `PebbleSender` or `PebbleInfoRetriever` (see the javap section
+    above), and the protocol defines no key for the watch to report what it opened. So
+    `ArtTransfer.INBOX_BYTES` is marked `// VERIFY:` and set to **512**, the floor the phone can
+    rely on: it is what `watch/src/c/main.c` passes to `app_message_open` today, and §12.3 has
+    the watch moving to `app_message_inbox_size_maximum()`, which is never smaller. The cost of
+    being conservative is more chunks (a full 64×64 8-bit image is 4096 bytes, so roughly ten
+    messages rather than one), which is the right direction to be wrong in. If a later PebbleKit
+    exposes the real budget, or the protocol gains a key for it, that one constant is the only
+    thing to change — the envelope around it is already measured exactly.
+11. **`ArtTransfer.FRAMING_HEADROOM_BYTES` — 64 bytes of the inbox left unused,** also
+    `// VERIFY:`. `sizeInBytes()` measures the *dictionary*; `app_message_open`'s argument sizes
+    the whole receive buffer, which is the dictionary plus framing the SDK documents no formula
+    for. Overshooting is not a graceful degradation — the watch's inbox-dropped handler fires
+    and every chunk of every image is lost, which looks like a broken transfer rather than like
+    a size problem. Deriving the exact overhead needs the firmware source, not `javap`.
+12. **Which artwork `MediaMetadata.getImages()` offers, and in what order,** is up to whatever
+    loaded the media. `CastController.artworkUrl` takes the **first** entry, deterministically:
+    Cast convention is smallest-first, the watch renders at most 64 pixels, and "always the
+    first" is what keeps `ART_TOKEN` stable for a track. A receiver that orders them differently
+    would give a larger download than necessary, and one that reorders them *between* metadata
+    updates for the same track would churn the token. Neither has been observed; both need a
+    real receiver. If it turns out to matter, pick by `WebImage.getWidth()`/`getHeight()`
+    instead — they exist (javap) but are frequently 0.
 
 ## Must be verified on real hardware
 
@@ -305,3 +465,22 @@ receiver behaviour (README_ARCH.md §12). In rough order:
 28. Check logcat for `Could not enter the foreground` (open item 7) and
     `Could not start the push service` (open item 6) — both are silent degradations by design and
     only logcat shows them.
+
+**Album art (protocol.md §12)**
+
+29. Load media whose metadata carries artwork; the watch shows the image within a few seconds of
+    the app opening, and every §5.3 state still renders correctly when it does not.
+30. **The token does not churn.** Pause, change volume, seek, and let the position ticker run for
+    a minute on one track: exactly one transfer happens, at the start. A second run of
+    `ART_CHUNK`s during any of that means `artToken` is reading something it should not.
+31. Change track mid-transfer: the chunks for the old image stop, and the new image arrives. Look
+    for `Artwork changed mid-transfer` in logcat and confirm the old run did not finish.
+32. Artwork that 404s, or media with no images at all: no error appears on the watch, playback
+    control keeps working, and the artwork area is simply blank.
+33. Nothing sensitive in logcat: **no artwork URL, no host, no query string**, on any failure
+    path (this is item 21 again, for a new source of URLs).
+34. `pebble logs` shows no dropped inbox messages during a transfer. If it does, open items 10
+    and 11 — the inbox size and the framing headroom — are the first things to re-check, not the
+    Bluetooth link.
+35. A retry does not re-download: trigger a failed transfer, let the watch retry, and confirm no
+    second network request (the cache is keyed by token).

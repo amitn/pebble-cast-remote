@@ -27,8 +27,8 @@
 #define DEVICE_NAME_MAX_BYTES 32
 #define ERROR_TEXT_MAX_BYTES 48
 
-/* protocol.md §1 — Keys. 5..9, 18..19 and 22+ are reserved; a receiver
-   ignores every key it does not know. */
+/* protocol.md §1 — Keys. 5..9, 19 and 28+ are reserved; a receiver ignores
+   every key it does not know. */
 typedef enum {
   KEY_PROTOCOL_VERSION = 0,
   KEY_MESSAGE_TYPE = 1,
@@ -44,7 +44,15 @@ typedef enum {
   KEY_DURATION_SECONDS = 16,
   KEY_DEVICE_NAME = 17,
   KEY_ERROR_CODE = 20,
-  KEY_ERROR_TEXT = 21
+  KEY_ERROR_TEXT = 21,
+  /* protocol.md §12 — album art. */
+  KEY_ART_TOKEN = 18,
+  KEY_ART_TOTAL_BYTES = 22,
+  KEY_ART_OFFSET = 23,
+  KEY_ART_DATA = 24,
+  KEY_ART_WIDTH = 25,
+  KEY_ART_HEIGHT = 26,
+  KEY_ART_FORMAT = 27
 } ProtocolKey;
 
 /* protocol.md §2 — Message types. */
@@ -52,7 +60,8 @@ typedef enum {
   MSG_COMMAND = 1,
   MSG_STATUS = 2,
   MSG_ACK = 3,
-  MSG_ERROR = 4
+  MSG_ERROR = 4,
+  MSG_ART_CHUNK = 5
 } ProtocolMessageType;
 
 /* protocol.md §3 — Commands. */
@@ -61,7 +70,8 @@ typedef enum {
   CMD_TOGGLE_PLAY_PAUSE = 2,
   CMD_VOLUME_DELTA = 3,
   CMD_TOGGLE_MUTE = 4,
-  CMD_SEEK_DELTA = 5
+  CMD_SEEK_DELTA = 5,
+  CMD_GET_ART = 6
 } ProtocolCommand;
 
 /* protocol.md §4 — Playback states. UNKNOWN is a display state, not an error. */
@@ -81,7 +91,8 @@ typedef enum {
   ERROR_NO_MEDIA = 3,
   ERROR_COMMAND_FAILED = 4,
   ERROR_UNSUPPORTED = 5,
-  ERROR_MALFORMED = 6
+  ERROR_MALFORMED = 6,
+  ERROR_ART_TOO_LARGE = 7
 } ProtocolErrorCode;
 
 /* protocol.md §3 — the volume step the watch buttons emit. The phone clamps
@@ -186,5 +197,148 @@ void protocol_volume_line(const CastState *state, char *out, size_t out_size);
 
 /* Next request ID. Wraps 0xFFFFFFFF -> 1, because 0 means "unsolicited". */
 uint32_t protocol_next_request_id(uint32_t current);
+
+/* =====================================================================
+   protocol.md §12 — Album art.
+
+   Artwork is pulled by the watch, never pushed: a STATUS carries a token,
+   and a token the watch does not already hold makes it send CMD_GET_ART.
+   The phone answers with a run of ART_CHUNK messages that this module
+   reassembles into a caller-owned buffer.
+
+   Everything here is pure. main.c owns the buffer and the GBitmap; this
+   module owns the *decisions*: which chunk belongs to the transfer, when a
+   transfer is broken, when we are allowed to ask again, and when we must
+   refuse an allocation outright. That is what makes §12.3 testable on the
+   host without a watch.
+   ===================================================================== */
+
+/* §12.3 — the two hard limits. A request above the edge limit is clamped; a
+   payload above the byte limit is REFUSED, never truncated, because a
+   truncated image is worse than no image. */
+#define ART_MAX_EDGE 64
+/* AppMessage inbox the watch asks for: one ART_CHUNK plus headroom (§12.3).
+   Not the firmware maximum — that is allocated from this app's heap. */
+#define ART_INBOX_BYTES 2048
+
+#define ART_MAX_BYTES 4096
+
+/* §12.3 — "at most twice per token, then gives up until the token changes".
+   Retries are counted on top of the first attempt, so a token is worth at
+   most ART_MAX_ATTEMPTS CMD_GET_ART messages, ever. */
+#define ART_MAX_RETRIES 2
+#define ART_MAX_ATTEMPTS (ART_MAX_RETRIES + 1)
+
+/* §12.2 — wire formats. Format 1 is one GColor8 byte per pixel; format 2 is
+   one bit per pixel, MSB first, each row padded to a whole byte. */
+typedef enum {
+  ART_FORMAT_NONE = 0,
+  ART_FORMAT_COLOR_8BIT = 1,
+  ART_FORMAT_BW_1BIT = 2
+} ProtocolArtFormat;
+
+/* One ART_CHUNK, already lifted out of the AppMessage dictionary by main.c.
+   `data` points at the message's own bytes and is only valid for the
+   duration of the call. */
+typedef struct {
+  uint32_t token;
+  uint32_t total_bytes;
+  uint32_t offset;
+  const uint8_t *data;
+  uint32_t length;
+  uint8_t width;
+  uint8_t height;
+  uint8_t format;
+} ArtChunk;
+
+/* The reassembly state machine. main.c keeps exactly one of these next to
+   the buffer it owns; this struct never points at that buffer. */
+typedef struct {
+  uint32_t token;           /* token we want / are assembling / hold; 0 = none */
+  uint32_t total_bytes;     /* ART_TOTAL_BYTES of the transfer in flight */
+  uint32_t received_bytes;  /* contiguous bytes written to the buffer so far */
+  uint8_t width;
+  uint8_t height;
+  uint8_t format;
+  uint8_t attempts;         /* CMD_GET_ART messages spent on `token` */
+  bool active;              /* the buffer holds a partial transfer */
+  bool complete;            /* the buffer holds the whole image for `token` */
+  bool gave_up;             /* no more requests for `token`, ever */
+} ArtTransfer;
+
+/* What a STATUS's ART_TOKEN means for the transfer state. */
+typedef enum {
+  ART_TOKEN_UNCHANGED = 0, /* same token (or still none): do nothing at all */
+  ART_TOKEN_CLEARED = 1,   /* token went to 0: drop the image, free the buffer */
+  ART_TOKEN_FETCH = 2      /* a new token: free the old image, send CMD_GET_ART */
+} ArtTokenAction;
+
+/* What a chunk did to the transfer. main.c only has to act on three of them:
+   COMPLETE builds the bitmap, ABORTED and TOO_LARGE free the buffer. */
+typedef enum {
+  ART_CHUNK_DROPPED = 0,   /* not ours (stale token, or nothing in flight) */
+  ART_CHUNK_ACCEPTED = 1,  /* stored; more bytes expected */
+  ART_CHUNK_COMPLETE = 2,  /* stored; the buffer now holds the whole image */
+  ART_CHUNK_ABORTED = 3,   /* gap / overrun / geometry changed: free and maybe retry */
+  ART_CHUNK_TOO_LARGE = 4  /* §12.4 ERROR_ART_TOO_LARGE: refused, not truncated */
+} ArtChunkResult;
+
+/* Idle state: no token, no image, no attempts. A NULL art is a no-op. */
+void art_transfer_init(ArtTransfer *art);
+
+/* §12.2 — bytes one row of `width` pixels occupies on the wire:
+   `width` for format 1, `(width + 7) / 8` for format 2. Returns 0 for a zero
+   width or a format this revision does not define. */
+uint32_t art_bytes_per_row(uint8_t width, uint8_t format);
+
+/* §12.2 — the exact payload size, known before the first chunk arrives:
+   `width * height` for format 1, `height * ((width + 7) / 8)` for format 2.
+   Returns 0 when the geometry or the format is unusable, which the caller
+   must treat as "cannot render this", not as "zero bytes". */
+uint32_t art_payload_size(uint8_t width, uint8_t height, uint8_t format);
+
+/* §12.3 — a requested edge is clamped into 1..ART_MAX_EDGE rather than
+   rejected. */
+uint8_t art_clamp_edge(int32_t edge);
+
+/* §12.2 — the wire packs 1-bit rows MSB first (bit 7 = leftmost pixel) but a
+   Pebble GBitmapFormat1Bit row is LSB first (bit 0 = leftmost pixel), so
+   every byte is reversed on the way into the bitmap. Pure and testable here
+   so the one bit of pixel twiddling in main.c is not the untested kind. */
+uint8_t art_reverse_bits(uint8_t byte);
+
+/* §12.1 — fold a STATUS's ART_TOKEN into the transfer state and say what
+   main.c must do about it. An unchanged token is ART_TOKEN_UNCHANGED even
+   when the last attempt failed: §12.3 forbids re-fetching until the token
+   itself changes, so a permanently broken image cannot become a radio loop.
+   A NULL art returns ART_TOKEN_UNCHANGED. */
+ArtTokenAction art_transfer_on_status_token(ArtTransfer *art, uint32_t token);
+
+/* §12.3 — may we put a CMD_GET_ART on the wire for the current token? Records
+   the attempt and returns true, or returns false and latches `gave_up` once
+   the first attempt plus ART_MAX_RETRIES retries are spent. Also false with
+   no token, with the image already in hand, or after a refusal. */
+bool art_transfer_request(ArtTransfer *art);
+
+/* §12.3 — feed one chunk in. `buffer` (of `buffer_size` bytes) belongs to the
+   caller; this function never allocates and never writes past buffer_size.
+
+   In order: a chunk for another token is DROPPED before anything else is even
+   looked at — that is what makes a track change mid-transfer safe. Then an
+   unusable geometry, a payload over ART_MAX_BYTES, or a buffer too small to
+   hold it is refused with ART_CHUNK_TOO_LARGE. Then an offset gap, a chunk
+   that would overrun ART_TOTAL_BYTES, or a mid-transfer change of
+   total/width/height/format aborts the transfer and resets the state so the
+   caller can free. Anything else is copied in.
+
+   After ART_CHUNK_ABORTED the caller may call art_transfer_request() again;
+   the retry budget decides whether it actually gets to. */
+ArtChunkResult art_transfer_receive(ArtTransfer *art, const ArtChunk *chunk,
+                                    uint8_t *buffer, size_t buffer_size);
+
+/* Give up on the current token without touching the retry budget of a future
+   one: used when main.c cannot build a bitmap out of an otherwise complete
+   payload. A NULL art is a no-op. */
+void art_transfer_discard(ArtTransfer *art);
 
 #endif /* PROTOCOL_H */

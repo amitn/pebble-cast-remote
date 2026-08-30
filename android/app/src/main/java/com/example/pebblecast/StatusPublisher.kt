@@ -7,6 +7,7 @@ import io.rebble.pebblekit2.client.DefaultPebbleSender
 import io.rebble.pebblekit2.common.model.PebbleDictionaryItem
 import io.rebble.pebblekit2.common.model.TransmissionResult
 import io.rebble.pebblekit2.common.model.WatchIdentifier
+import io.rebble.pebblekit2.common.util.sizeInBytes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -87,6 +88,21 @@ class StatusPublisher(
     }
 
     /**
+     * How many bytes [fields] occupies once encoded as a Pebble dictionary, or -1 if it cannot
+     * be encoded at all.
+     *
+     * This is what lets [ArtTransfer] size an `ART_CHUNK` against the real wire format instead
+     * of estimating it (protocol.md §12.3: the phone must not assume). PebbleKit's own
+     * `Map<UInt, PebbleDictionaryItem>.sizeInBytes()` is the measurement — javap against
+     * `io.rebble.pebblekit2:common:1.3.0` shows it as `1 + Σ(PEBBLE_DICTIONARY_TUPLE_HEADER_SIZE
+     * + item.size)`, with that constant declared as `7`, which is the one-byte tuple count plus
+     * the 4-byte key, 1-byte type and 2-byte length of every entry. Computing the same sum by
+     * hand here would be a second copy of a number the library already owns.
+     */
+    fun encodedSize(fields: Map<Int, Any>): Int =
+        runCatching { toDictionary(fields).sizeInBytes() }.getOrDefault(-1)
+
+    /**
      * A queued send is not a delivered one. Anything other than [TransmissionResult.Success]
      * is the single most useful line in the log when the watch "just does not update"
      * (README_ARCH.md §12), so it is recorded per watch — by result type only, never with
@@ -134,13 +150,28 @@ class StatusPublisher(
                 Protocol.KEY_MUTED,
                 Protocol.KEY_ERROR_CODE -> PebbleDictionaryItem.UInt8(asUInt8(key, value))
 
+                // §12: the art dimensions and the format are uint8 like the rest of the row
+                // above; the watch clamps its request to ART_MAX_EDGE (64), so neither edge can
+                // reach 256.
+                Protocol.KEY_ART_WIDTH,
+                Protocol.KEY_ART_HEIGHT,
+                Protocol.KEY_ART_FORMAT -> PebbleDictionaryItem.UInt8(asUInt8(key, value))
+
                 Protocol.KEY_REQUEST_ID,
                 Protocol.KEY_POSITION_SECONDS,
-                Protocol.KEY_DURATION_SECONDS -> PebbleDictionaryItem.UInt32(asUInt32(key, value))
+                Protocol.KEY_DURATION_SECONDS,
+                Protocol.KEY_ART_TOKEN,
+                Protocol.KEY_ART_TOTAL_BYTES,
+                Protocol.KEY_ART_OFFSET -> PebbleDictionaryItem.UInt32(asUInt32(key, value))
 
                 Protocol.KEY_TITLE,
                 Protocol.KEY_DEVICE_NAME,
                 Protocol.KEY_ERROR_TEXT -> PebbleDictionaryItem.Text(asText(key, value))
+
+                // The only binary key in the protocol (§1 key 24). `PebbleDictionaryItem.Bytes`
+                // takes a ByteArray and reports its own encoded size, both confirmed with javap
+                // against io.rebble.pebblekit2:common:1.3.0.
+                Protocol.KEY_ART_DATA -> PebbleDictionaryItem.Bytes(asBytes(key, value))
 
                 // KEY_ARGUMENT is watch -> phone only and never appears in a reply.
                 else -> {
@@ -163,6 +194,11 @@ class StatusPublisher(
     private fun asText(key: Int, value: Any): String = when (value) {
         is String -> value
         else -> throw IllegalArgumentException("key $key: expected String, got ${typeOf(value)}")
+    }
+
+    private fun asBytes(key: Int, value: Any): ByteArray = when (value) {
+        is ByteArray -> value
+        else -> throw IllegalArgumentException("key $key: expected ByteArray, got ${typeOf(value)}")
     }
 
     /**

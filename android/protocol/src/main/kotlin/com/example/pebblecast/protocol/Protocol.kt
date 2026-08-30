@@ -22,7 +22,7 @@ object Protocol {
     const val VERSION: Int = 1
 
     // ---- §1 Keys -----------------------------------------------------------------------
-    // Keys 5–9, 18–19 and 22+ are reserved. A receiver ignores unknown keys.
+    // Keys 5–9, 19 and 28+ are reserved. A receiver ignores unknown keys.
 
     /** `uint8`, both directions. Always [VERSION] for this revision. */
     const val KEY_PROTOCOL_VERSION: Int = 0
@@ -69,6 +69,30 @@ object Protocol {
     /** string, phone → watch. UTF-8, ≤ [ERROR_TEXT_MAX_BYTES] including the C NUL. */
     const val KEY_ERROR_TEXT: Int = 21
 
+    // §12 album art. ART_TOKEN travels both ways: it is in every STATUS and the watch echoes
+    // the one it is asking for back in CMD_GET_ART, so a chunk for stale artwork is droppable.
+
+    /** `uint32`, both directions. Identifies the current artwork; `0` = none (§12.1). */
+    const val KEY_ART_TOKEN: Int = 18
+
+    /** `uint32`, phone → watch. Size of the whole image payload, known before the first chunk. */
+    const val KEY_ART_TOTAL_BYTES: Int = 22
+
+    /** `uint32`, phone → watch. Byte offset of this chunk; chunks ascend (§12.1). */
+    const val KEY_ART_OFFSET: Int = 23
+
+    /** bytes, phone → watch. This chunk's slice of the payload. */
+    const val KEY_ART_DATA: Int = 24
+
+    /** `uint8`, phone → watch. Pixels; `1..`[ART_MAX_EDGE]. */
+    const val KEY_ART_WIDTH: Int = 25
+
+    /** `uint8`, phone → watch. Pixels; `1..`[ART_MAX_EDGE]. */
+    const val KEY_ART_HEIGHT: Int = 26
+
+    /** `uint8`, both directions. [ART_FORMAT_COLOR_8BIT] or [ART_FORMAT_BW_1BIT] (§12.2). */
+    const val KEY_ART_FORMAT: Int = 27
+
     // ---- §2 Message types --------------------------------------------------------------
 
     /** watch → phone. */
@@ -82,6 +106,9 @@ object Protocol {
 
     /** phone → watch. Always carries a complete snapshot too, so the watch is never stuck. */
     const val MSG_ERROR: Int = 4
+
+    /** phone → watch. One slice of an artwork payload (§12.1). Never sent unsolicited. */
+    const val MSG_ART_CHUNK: Int = 5
 
     // ---- §3 Commands -------------------------------------------------------------------
 
@@ -97,8 +124,17 @@ object Protocol {
     /** No argument. */
     const val CMD_TOGGLE_MUTE: Int = 4
 
-    /** Signed seconds. Phase 2 — the receiver answers [ERROR_UNSUPPORTED] for now. */
+    /** Signed seconds. The receiver clamps to ±300 and saturates into `[0, duration]`. */
     const val CMD_SEEK_DELTA: Int = 5
+
+    /**
+     * Argument is the longest edge in pixels the watch wants (`1..`[ART_MAX_EDGE]); the message
+     * also carries [KEY_ART_FORMAT] and [KEY_ART_TOKEN] (§12.1).
+     *
+     * Idempotent, like [CMD_GET_STATUS]: exempt from duplicate suppression, because a retry of
+     * a transfer that died mid-run must be answered rather than swallowed (§12.3).
+     */
+    const val CMD_GET_ART: Int = 6
 
     // ---- §5 Error codes ----------------------------------------------------------------
 
@@ -123,6 +159,14 @@ object Protocol {
     /** A required key was missing or wrong-typed. */
     const val ERROR_MALFORMED: Int = 6
 
+    /**
+     * The requested artwork exceeds [ART_MAX_BYTES] at the requested size (§12.4).
+     *
+     * Refused, never truncated: a torn image is worse than no image, and artwork is decorative
+     * so the watch simply renders nothing (§12.3).
+     */
+    const val ERROR_ART_TOO_LARGE: Int = 7
+
     // ---- §7 String budgets -------------------------------------------------------------
     //
     // These are the C buffer sizes, so they INCLUDE the terminating NUL. A JVM String has no
@@ -136,4 +180,30 @@ object Protocol {
 
     /** `char error_text[48]` on the watch. */
     const val ERROR_TEXT_MAX_BYTES: Int = 48
+
+    // ---- §12 Album art -----------------------------------------------------------------
+
+    /**
+     * Longest edge of a transferred image, in pixels (§12.3). A larger request is clamped
+     * rather than refused, so a future watch asking for 200 gets 64 instead of an error.
+     */
+    const val ART_MAX_EDGE: Int = 64
+
+    /**
+     * Largest whole payload, in bytes (§12.3). Exactly [ART_MAX_EDGE]² — a full-size
+     * [ART_FORMAT_COLOR_8BIT] square is the biggest thing the clamp can produce.
+     */
+    const val ART_MAX_BYTES: Int = 4096
+
+    /**
+     * §12.2 format 1: one byte per pixel, row-major, no row padding. The byte is a Pebble
+     * `GColor8` — `a:2 r:2 g:2 b:2` — so an opaque pixel is `0xC0 or (r shl 4) or (g shl 2) or b`.
+     */
+    const val ART_FORMAT_COLOR_8BIT: Int = 1
+
+    /**
+     * §12.2 format 2: one bit per pixel, row-major, MSB first, each row padded to a whole byte.
+     * `1` = white. For Aplite and Diorite.
+     */
+    const val ART_FORMAT_BW_1BIT: Int = 2
 }

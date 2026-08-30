@@ -206,4 +206,63 @@ class CommandCodecTest {
         val message = ok(commandFields(command = 99))
         assertEquals(99, message.command)
     }
+
+    // ---- §12.1 CMD_GET_ART carries three values, not one --------------------------------
+
+    @Test
+    fun `a get art command decodes its edge, format and token`() {
+        val message = ok(artCommandFields(maxEdge = 48, format = Protocol.ART_FORMAT_BW_1BIT, token = 9L))
+
+        assertEquals(Protocol.CMD_GET_ART, message.command)
+        assertEquals(48, message.argument, "ARGUMENT is the requested longest edge")
+        assertEquals(Protocol.ART_FORMAT_BW_1BIT, message.artFormat)
+        assertEquals(9L, message.artToken)
+    }
+
+    @Test
+    fun `an edge above the protocol maximum decodes unchanged and is clamped later`() {
+        // Decoding reports what arrived; §12.3 clamping is the router's and the codec's job, the
+        // same division of labour as a version mismatch.
+        assertEquals(200, ok(artCommandFields(maxEdge = 200)).argument)
+    }
+
+    @Test
+    fun `absent art keys decode as zero rather than failing`() {
+        val message = ok(artCommandFields(maxEdge = null, format = null, token = null))
+
+        assertEquals(0, message.argument)
+        assertEquals(0, message.artFormat)
+        assertEquals(0L, message.artToken)
+    }
+
+    @Test
+    fun `a wrong-typed art format is malformed`() {
+        val invalid = assertInstanceOf(
+            DecodeResult.Invalid::class.java,
+            CommandCodec.decode(artCommandFields() + (Protocol.KEY_ART_FORMAT to "colour")),
+        )
+        assertEquals(Protocol.ERROR_MALFORMED, invalid.errorCode)
+    }
+
+    @Test
+    fun `a wrong-typed art token is malformed`() {
+        val invalid = assertInstanceOf(
+            DecodeResult.Invalid::class.java,
+            CommandCodec.decode(artCommandFields() + (Protocol.KEY_ART_TOKEN to 1.5)),
+        )
+        assertEquals(Protocol.ERROR_MALFORMED, invalid.errorCode)
+    }
+
+    @Test
+    fun `an art token packed into a signed int comes back unsigned`() {
+        assertEquals(4_294_967_295L, ok(artCommandFields(token = -1L)).artToken)
+    }
+
+    @Test
+    fun `a command that is not about art still decodes with zeroed art fields`() {
+        val message = ok(commandFields(Protocol.CMD_VOLUME_DELTA, argument = 5))
+
+        assertEquals(0, message.artFormat)
+        assertEquals(0L, message.artToken)
+    }
 }
