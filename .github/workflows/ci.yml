@@ -67,6 +67,66 @@ jobs:
           path: watch/build/*.pbw
           if-no-files-found: error
 
+  emulator:
+    # The only test here that runs real firmware. It catches what a host build
+    # cannot: a crash in init(), a layout that throws, an allocation the watch
+    # cannot afford. It proves nothing about Bluetooth or Cast - no phone exists.
+    #
+    # x86_64 only, and not because of aapt2 this time: `--emulator` launches the
+    # app through pypkjs, whose STPyV8 dependency has no linux-aarch64 wheel. On
+    # ARM64 the script skips itself. `--vnc` keeps QEMU off SDL so no X is needed.
+    name: Emulator smoke (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false          # one bad platform should not hide the other six
+      matrix:
+        platform: [aplite, basalt, chalk, diorite, emery, flint, gabbro]
+    steps:
+      - uses: actions/checkout@v7
+
+      # qemu-pebble links against these even when told not to open a window.
+      - name: Install QEMU runtime libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libsdl2-2.0-0 libglib2.0-0 libpixman-1-0 libsndio7.0
+
+      - name: Cache Pebble SDK
+        id: cache-sdk
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/pebble-sdk
+          key: pebble-sdk-${{ runner.os }}-4.33.1
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: false
+
+      # No --no-deps here, unlike the ARM64 installer: on x86_64 pypkjs resolves,
+      # and the emulator needs it.
+      - name: Install pebble-tool
+        run: |
+          uv tool install --python 3.12 pebble-tool
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Pebble SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: pebble sdk install latest
+
+      - name: Build watch app
+        working-directory: watch
+        run: pebble build
+
+      - name: Boot, install, screenshot
+        run: ./scripts/emulator-smoke ${{ matrix.platform }}
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshot-${{ matrix.platform }}
+          path: watch/build/screenshot-*.png
+          if-no-files-found: warn
+
   protocol:
     name: Protocol module (JVM tests)
     runs-on: ubuntu-latest

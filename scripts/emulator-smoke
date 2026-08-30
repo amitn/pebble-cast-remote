@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# emulator-smoke <platform> [out.png]
+#
+# Boots the Pebble emulator, installs the built .pbw, and proves the app actually
+# renders — the cheapest test that exercises real firmware instead of a host build.
+# It catches what unit tests structurally cannot: a crash in init(), a layout that
+# throws, or an allocation the watch cannot afford. It says nothing about Bluetooth
+# or Cast; the phone is not involved.
+#
+#   scripts/emulator-smoke basalt
+#   scripts/emulator-smoke emery /tmp/emery.png
+#
+# REQUIRES pypkjs, which is what `--emulator` uses to launch an app. On ARM64 Linux
+# our pebble-tool is installed without it (see docs/pebble-on-arm64.md), so this
+# script only works on x86_64 — which is why CI runs it and your laptop may not.
+# `--vnc` keeps QEMU off SDL so no X server is needed.
+
+set -uo pipefail
+
+PLATFORM="${1:-basalt}"
+OUT="${2:-}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+OUT="${OUT:-$REPO_ROOT/watch/build/screenshot-$PLATFORM.png}"
+
+command -v pebble >/dev/null || { echo "emulator-smoke: pebble not on PATH" >&2; exit 1; }
+[[ -d "$REPO_ROOT/watch" ]] || { echo "emulator-smoke: no watch/ directory" >&2; exit 1; }
+
+# pebble-tool lives in its own venv, so the system python3 knows nothing about
+# pypkjs. Ask the interpreter the `pebble` console script actually runs under.
+PEBBLE_PY="$(head -1 "$(command -v pebble)" | sed 's|^#!||; s|^ *||')"
+[[ -x "$PEBBLE_PY" ]] || PEBBLE_PY=python3
+
+if ! "$PEBBLE_PY" -c "import pypkjs" 2>/dev/null; then
+  echo "emulator-smoke: SKIP — pypkjs is not installed, so --emulator cannot launch an app."
+  echo "  This is expected on ARM64 (docs/pebble-on-arm64.md). CI runs this on x86_64."
+  exit 0
+fi
+
+cleanup() { pebble kill --force >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+cd "$REPO_ROOT/watch" || exit 1
+
+echo "emulator-smoke[$PLATFORM]: installing"
+if ! timeout 300 pebble install --emulator "$PLATFORM" --vnc; then
+  echo "emulator-smoke[$PLATFORM]: FAIL — install/launch returned non-zero" >&2
+  exit 1
+fi
+
+# The app draws on its first render pass; give the firmware a moment rather than
+# racing it, or a slow runner produces a false "blank screen" failure.
+sleep 8
+
+echo "emulator-smoke[$PLATFORM]: screenshotting"
+rm -f "$OUT"
+if ! timeout 180 pebble screenshot --emulator "$PLATFORM" "$OUT"; then
+  echo "emulator-smoke[$PLATFORM]: FAIL — screenshot returned non-zero" >&2
+  exit 1
+fi
+[[ -s "$OUT" ]] || { echo "emulator-smoke[$PLATFORM]: FAIL — no screenshot written" >&2; exit 1; }
+
+# A blank screen is the signature of a crash in init() or a layout that never drew.
+# Decoding the PNG by hand keeps this dependency-free.
+python3 - "$OUT" "$PLATFORM" <<'PY'
+import sys, zlib, struct
+path, platform = sys.argv[1], sys.argv[2]
+data = open(path, 'rb').read()
+width = height = None
+idat = b''
+i = 8
+while i + 8 <= len(data):
+    length = struct.unpack('>I', data[i:i+4])[0]
+    ctype = data[i+4:i+8]
+    if ctype == b'IHDR':
+        width, height, depth, colour = struct.unpack('>IIBB', data[i+8:i+18])
+    elif ctype == b'IDAT':
+        idat += data[i+8:i+8+length]
+    i += 12 + length
+
+if width is None or not idat:
+    print(f"emulator-smoke[{platform}]: FAIL - not a decodable PNG")
+    sys.exit(1)
+
+raw = zlib.decompress(idat)
+channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(colour)
+if channels is None or depth != 8:
+    print(f"emulator-smoke[{platform}]: {width}x{height}, unusual PNG "
+          f"(depth={depth} colour={colour}) - only checking it decoded")
+    sys.exit(0)
+
+stride = width * channels
+colours = set()
+for y in range(height):
+    start = y * (stride + 1) + 1        # +1 for the per-row filter byte
+    row = raw[start:start + stride]
+    for x in range(0, len(row), channels):
+        colours.add(bytes(row[x:x+3]))
+
+print(f"emulator-smoke[{platform}]: {width}x{height}, {len(colours)} distinct colours")
+if len(colours) < 2:
+    print(f"emulator-smoke[{platform}]: FAIL - screen is blank, the app did not draw")
+    sys.exit(1)
+print(f"emulator-smoke[{platform}]: PASS")
+PY
