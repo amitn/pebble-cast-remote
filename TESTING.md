@@ -144,10 +144,20 @@ amount of host-side testing substitutes.
 4. Load a known-good HTTPS test media URL from the companion.
 5. Open the watch app; verify device, title, playback and volume arrive.
 6. Press Select and verify pause, then status confirmation.
-7. Press Up/Down and verify bounded volume changes.
+7. Press Up/Down and verify bounded volume changes. Note these are single clicks now —
+   there is no auto-repeat; see `watch/README.md` for why.
 8. Long-press Select and verify mute toggles.
-9. Turn Wi-Fi off/on and verify session/status recovery.
-10. Close the watch app and verify periodic publishing stops.
+9. Long-press Up/Down and verify a ±30 s seek, and that holding near either end **saturates**
+   rather than erroring.
+10. Play live/unknown-duration media and verify a seek fails with a message, not a crash.
+11. Verify the displayed position advances between status messages, and snaps back to the
+    confirmed value when one arrives — it must never run ahead of the phone.
+12. Turn Wi-Fi off/on and verify session/status recovery.
+13. Background the phone app while playing and verify the watch **still** receives status
+    changes — this is what `StatusPushService` exists for.
+14. Deny the notification permission and verify the push service still works.
+15. Close the watch app and verify periodic publishing stops *and* the foreground service
+    goes away — it must not outlive the watch app.
 
 ### Device-level cases (`README_ARCH.md` §15)
 
