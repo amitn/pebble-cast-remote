@@ -82,6 +82,7 @@ optional.
 | `watch-c-tests` | The C column of §2, against `watch/src/c/protocol.c` compiled for the host | a host C compiler (`cc`/`gcc`/`clang`) | `scripts/test-watch` |
 | `protocol-jvm` | The Kotlin column of §2, plus `CommandRouter` against a fake `CastCommands` | JDK + Gradle. **No Android SDK** | `cd android/protocol && gradle test` |
 | `android-apk` | The companion module compiles and links against PebbleKit and the Cast SDK | JDK 17+, Gradle, Android SDK (platform 35) | `cd android && ./gradlew :app:assembleDebug` |
+| `protocol-emu` | The watch app's **protocol handling** on real firmware: STATUS, ERROR, version mismatch, and the whole album-art transfer, driven by a fake phone | `pebble` CLI + Pebble SDK | `scripts/protocol-test` |
 
 `android-apk` is a compile check, not a test. Nothing about Cast behaviour is asserted by
 it; it only catches the class of error where the app module and `android/protocol/` have
@@ -98,6 +99,7 @@ here; the fourth cannot run on this architecture at all.
 | `watch-c-tests` | **PASS** — 27 tests, 267 checks, 0 failures | Needs `build-essential`. Compiles `watch/src/c/protocol.c` for the host, which is why that file has no `pebble.h` dependency. |
 | `protocol-jvm` | **PASS** — 113 tests, 0 failures | JDK 17 + the committed `android/protocol/gradlew` (Gradle 8.10.2). No Android SDK needed, by design. |
 | `emulator` | **PASS** — runs here too, and in CI across 7 platforms | Boots real firmware, installs the `.pbw`, drives the buttons, screenshots it. Uses `--emulator` where pypkjs exists and `--qemu` where it does not, so ARM64 runs it as well. |
+| `protocol-emu` | **PASS** — 65 checks on basalt, 65 on diorite | `scripts/protocol-test`, ~1m45s per platform. Needs no phone and no hardware; see below. |
 | `android-apk` | **Cannot run here.** Built in CI instead. | See below. `:app:compileDebugKotlin` *does* succeed locally, so the sources are compiler-checked; only packaging is blocked. |
 
 #### Why the APK cannot be built on ARM64
@@ -122,10 +124,11 @@ run `adb logcat` against it.
 
 #### The emulator suite
 
-`scripts/emulator-smoke <platform>` is the only test here that runs real firmware, and it
-covers what a host build and a JVM unit test structurally cannot: a crash in `init()`, a
-layout that throws, an allocation the watch cannot afford. It proves nothing about Bluetooth
-or Cast — no phone exists in CI.
+`scripts/emulator-smoke <platform>` is the cheaper of the two tests here that run real
+firmware — the other is `scripts/protocol-test`, below — and it covers what a host build and
+a JVM unit test structurally cannot: a crash in `init()`, a layout that throws, an allocation
+the watch cannot afford. It drives the app with no phone attached at all. It proves nothing
+about Bluetooth or Cast — no phone exists in CI.
 
 It also presses the buttons — `select`, `up`, `down`, long `select`, long `up` — through
 `scripts/emu-button`. pebble-tool has no button command (`emu-control` puts it behind a
@@ -147,6 +150,128 @@ Three traps, all of which produced a green tick over a broken test:
   of the modal — which is what led to the false conclusion that `pebble install --qemu`
   side-loads without launching. It launches; the modal was hiding it. The probe now clears
   the modal with a BACK press before handing the emulator over.
+
+#### The protocol suite
+
+`scripts/protocol-test` is the only test that drives the watch app's **protocol
+handling** — as opposed to its boot and its buttons — and it does it on real
+emulated firmware with no phone and no hardware involved.
+
+```bash
+scripts/protocol-test                      # basalt: boot, install, assert, tear down
+scripts/protocol-test --platform diorite   # the 1-bit album-art path
+scripts/protocol-test --no-boot --keep     # reuse a running emulator (fast loop)
+```
+
+It works because QEMU exposes the Pebble protocol on a TCP serial port, and an
+`AppMessage` arriving there is indistinguishable to the watch app from one arriving
+over Bluetooth from the companion. `scripts/fake-phone` is therefore a phone: it holds
+Cast state, answers every command in `protocol.md` §3, honours the §6 rules (monotonic
+request ids, duplicate suppression, `CMD_GET_STATUS` and `CMD_GET_ART` exempt), and
+serves album art as a run of `ART_CHUNK`s per §12. It is also usable on its own, which
+is the fastest way to look at a state by hand:
+
+```bash
+scripts/pebble-emu basalt 12344 && (cd watch && pebble install --qemu localhost:12344)
+scripts/fake-phone --list-scenarios
+scripts/fake-phone --scenario art --screenshot /tmp/art.png
+```
+
+Everything is asserted against the framebuffer, over the same socket (QEMU's serial
+port takes exactly one TCP client, so `pebble screenshot` cannot run alongside a
+connected phone; screenshots come from `libpebble2.services.screenshot`). Every frame
+is saved under `watch/build/protocol-test/<platform>/`.
+
+What it covers:
+
+- **A STATUS reaches the screen**, field by field. Each check pushes a snapshot that
+  differs in exactly one key and requires the pixels to change **only** in that field's
+  band — so "the title arrived" means "the title band repainted and the other four
+  lines did not", not merely "something changed".
+- **Every §4 playback state, plus disconnected**, renders a distinct status line.
+- **An ERROR renders its text and the next STATUS clears it** — the recovered frame
+  must be byte-identical to the frame before the error.
+- **A protocol version that is not 1** is answered, not fatal (§6.7), and a version-1
+  STATUS afterwards restores the screen.
+- **Launch behaviour**: restarting the app makes it send `CMD_GET_STATUS` with request
+  id 1 (§6.1, `README_ARCH.md` §4 step 5).
+- **A real command round trip**: a button press becomes `CMD_VOLUME_DELTA`, the phone
+  applies it, and only the confirmed STATUS repaints — an unanswered press must move
+  nothing (§6.3).
+- **Album art, end to end** (§12): the request's edge, format and token are checked
+  against §12.1, the run is served as multiple ascending chunks, and the drawn image
+  is then located in the framebuffer and compared **pixel for pixel** against the
+  bytes that went on the wire. The test image is a two-axis gradient with a diagonal
+  and an off-centre block precisely so that a stride, bit-order or orientation bug
+  cannot hide; on failure the harness reports which transform the screen matches
+  instead ("mirrored horizontally", "rows shifted, which is what a wrong row stride
+  looks like").
+- **A track change mid-transfer** (§12.3): half a run under one token, the rest under
+  another. The watch must drop the stale chunks, show neither the old image nor a
+  half-assembled one, and still fetch the next image rather than wedging.
+- **An oversized payload** (§12.3/§12.4) draws nothing at all, is not retried, and
+  does not stop the next well-sized image from working.
+- **Survival**: the firmware NACKs an `AppMessage` addressed to an app that is not
+  running, so an ACK at the end is proof the app is still the foreground app — and the
+  final frame is compared against the stock watchface captured before installing.
+
+##### What it does NOT cover — read this before trusting it
+
+- **It is not Bluetooth.** The bytes go over a TCP socket into QEMU. No pairing, no
+  reconnect, no radio, no real MTU or throughput. An album-art transfer that is
+  instant here can still be unusably slow on a wrist.
+- **It is not Cast, and it is not the companion.** No Chromecast, no Google Cast SDK,
+  no `CastController`, no `StatusPushService`, no PebbleKit. Everything in §4 of this
+  file is still untested.
+- **The fake phone is our own code.** It was written from `protocol/protocol.md`, and
+  so was the watch app. The suite therefore proves that the watch agrees with *this
+  harness's reading of the contract* — **a misreading shared by both would pass
+  silently**. It is a consistency check against a second implementation, not against
+  the specification itself, and it is emphatically not a substitute for running the
+  real Kotlin companion against the real watch app. Where the two disagree the suite
+  is the weaker authority: `protocol.md` wins, and a check that contradicts it is a
+  bug in the check.
+- **It cannot read text.** There is no OCR. "`TITLE` reaches the screen" is really
+  "the title band's pixels changed when `TITLE` changed and no other band moved". That
+  catches a field wired to the wrong layer, a field dropped on the floor, and a layout
+  that repaints the wrong region; it does **not** catch a wrong string, a truncation
+  bug, or a spelling mistake. Album art is the exception — that one *is* compared pixel
+  for pixel, because the expected pixels are known exactly.
+- **One platform per run.** `--platform` picks it, and the two that matter for artwork
+  are a colour one (basalt: `ART_FORMAT` 1) and a black-and-white one (diorite:
+  `ART_FORMAT` 2, where the wire's 6-byte rows and MSB-first bits meet a `GBitmap`
+  with a different stride and the opposite bit order). Running only one of them leaves
+  half of §12.2 unexercised.
+- **It is a screenshot test, so it is a timing test.** Each assertion sleeps for the
+  redraw. A heavily loaded machine can produce a frame mid-repaint; a failure that does
+  not reproduce is worth re-running once before believing it.
+
+##### Known divergences from `protocol.md`, found by this suite
+
+Recorded here rather than papered over in the tests. The suite is green with these
+present; none of them is asserted, because `protocol.md` is the authority and the fix
+belongs in the app or in the contract, not in a test that blesses the behaviour.
+
+- **A bad `PROTOCOL_VERSION` on an `ART_CHUNK` paints an error at the user.**
+  `main.c inbox_received()` checks the version *before* it dispatches on
+  `MESSAGE_TYPE`, so one chunk of a run carrying version 2 is handled as a §6.7
+  version mismatch: the status line becomes "Update phone app" over a session that is
+  working perfectly, and the transfer dies. §12.3 says the opposite — "a failed
+  transfer is never an error the user sees ... it just leaves the artwork blank".
+  Repro: `scripts/fake-phone --scenario art-bad-version`.
+- **`ERROR_ART_TOO_LARGE` (§12.4) cannot be sent by the side that detects it.** The
+  watch is what computes the payload size and refuses it (§12.3), but `ERROR_CODE` is a
+  phone → watch key and the watch has no error message type at all — its only outbound
+  message is a `COMMAND`. So the code is only usable by a phone that catches the
+  condition first, and the watch's refusal is necessarily silent.
+- **§6.4's "every phone → watch key in §1 is present" cannot be meant literally.** §1
+  lists `ART_TOTAL_BYTES`, `ART_OFFSET`, `ART_DATA`, `ART_WIDTH`, `ART_HEIGHT` and
+  `ART_FORMAT` as phone → watch keys, and none of them belongs in a `STATUS`. The fake
+  phone sends the eleven status keys; the watch is content with that.
+- **An `ART_CHUNK` whose `ART_TOTAL_BYTES` disagrees with its geometry aborts the
+  transfer.** Sensible, and what `protocol.c` does — but §12 never says so, and a phone
+  written only from the document could ship that bug and see artwork silently never
+  appear.
 
 #### CI
 

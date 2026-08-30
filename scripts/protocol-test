@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""protocol-test — drive the watch app's protocol handling on real firmware.
+
+    scripts/protocol-test                      # basalt, boots and kills the emulator
+    scripts/protocol-test --platform diorite   # the 1-bit album-art path
+    scripts/protocol-test --no-boot --keep     # reuse a running emulator (fast loop)
+
+What this is for. `watch/tests/test_protocol.c` compiles `protocol.c` for the host
+and asserts it against a synthetic harness; `scripts/emulator-smoke` proves the app
+boots and survives button presses. Between them, nothing had ever pushed a real
+STATUS or a real run of ART_CHUNKs at the app. This does: it boots the emulator,
+installs the `.pbw`, and then acts as the phone — `scripts/fake-phone` — over the
+same QEMU serial port the Android companion's traffic would arrive on.
+
+Every assertion is made against the framebuffer, because the framebuffer is the
+only thing that can distinguish "the code path ran" from "the user saw the right
+thing". Each check either compares whole frames or compares one horizontal band,
+so a claim like "the title reached the screen" is really "the pixels in the title
+band changed and nothing else did" — which is a much stronger statement than any
+unit test in this repo makes.
+
+Exits non-zero on the first-to-last failure, and prints why.
+"""
+import argparse
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import time
+from importlib.machinery import SourceFileLoader
+
+
+def _reexec_under_pebble_interpreter():
+    """pebble-tool lives in its own venv, so `python3` here usually cannot import
+    libpebble2. Re-exec under the interpreter the `pebble` console script uses, so
+    this works however it is invoked - including from other scripts."""
+    if os.environ.get("PROTOCOL_TEST_REEXEC"):
+        return
+    pebble = shutil.which("pebble")
+    if not pebble:
+        return
+    try:
+        with open(pebble) as handle:
+            shebang = handle.readline().strip()
+    except OSError:
+        return
+    if not shebang.startswith("#!"):
+        return
+    interpreter = shebang[2:].strip()
+    if not interpreter or not os.path.exists(interpreter):
+        return
+    if os.path.realpath(interpreter) == os.path.realpath(sys.executable):
+        return
+    os.environ["PROTOCOL_TEST_REEXEC"] = "1"
+    os.execv(interpreter, [interpreter, os.path.abspath(__file__)] + sys.argv[1:])
+
+
+try:
+    import libpebble2  # noqa: F401
+except ImportError:
+    _reexec_under_pebble_interpreter()
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+
+
+def _load_fake_phone():
+    """`scripts/fake-phone` has no .py extension, so it needs an explicit loader."""
+    # Importing it would otherwise litter scripts/ with a __pycache__ directory.
+    sys.dont_write_bytecode = True
+    path = os.path.join(SCRIPT_DIR, "fake-phone")
+    loader = SourceFileLoader("fake_phone", path)
+    spec = importlib.util.spec_from_loader("fake_phone", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+fp = _load_fake_phone()
+
+# ------------------------------------------------------- platform geometry
+
+# ART_EDGE from watch/src/c/main.c, which picks it from the display, and the
+# wire format from PBL_COLOR / PBL_BW. Duplicated here rather than parsed,
+# because a test that derived it from main.c would agree with main.c by
+# construction and could never catch a mismatch.
+PLATFORMS = {
+    "aplite":  dict(width=144, height=168, round=False, color=False, art_edge=48),
+    "basalt":  dict(width=144, height=168, round=False, color=True,  art_edge=48),
+    "chalk":   dict(width=180, height=180, round=True,  color=True,  art_edge=40),
+    "diorite": dict(width=144, height=168, round=False, color=False, art_edge=48),
+    "emery":   dict(width=200, height=228, round=False, color=True,  art_edge=64),
+    "flint":   dict(width=144, height=168, round=False, color=False, art_edge=48),
+    "gabbro":  dict(width=260, height=260, round=True,  color=True,  art_edge=64),
+}
+
+
+def text_bands(height):
+    """The no-art layout of main.c apply_layout(false), as row ranges."""
+    y = (height * 5) // 100
+    bands = {}
+    for name, percent in (("device", 13), ("title", 27), ("state", 17),
+                          ("volume", 16), ("time", 12)):
+        span = (height * percent) // 100
+        bands[name] = (y, y + span)
+        y += span
+    return bands
+
+
+def art_origin(platform):
+    """Where main.c apply_layout(true) puts a square image of ART_EDGE."""
+    spec = PLATFORMS[platform]
+    h, w, edge = spec["height"], spec["width"], spec["art_edge"]
+    tall = h >= 200
+    gap = 8 if tall else 6
+    text_h = sum((20, 30, 26, 26, 20) if tall else (18, 24, 22, 22, 18))
+    block = edge + gap + text_h
+    y = ((h - block) // 2) if h > block else 0
+    return ((w - edge) // 2, y + (edge - edge) // 2)
+
+
+# ------------------------------------------------------------ image helpers
+
+def band(rows, span):
+    lo, hi = span
+    return tuple(rows[max(0, lo):min(len(rows), hi)])
+
+
+def changed_rows(before, after):
+    return [y for y in range(min(len(before), len(after)))
+            if before[y] != after[y]]
+
+
+def save_png(rows, path):
+    import png
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    png.from_array(rows, mode="RGB;8").save(path)
+    return path
+
+
+def find_image(rows, expected):
+    """Exact-match search for `expected` (a list of RGB row bytes) in a frame.
+
+    Exact, not fuzzy: the wire pixels, the GBitmap and the screenshot decoder all
+    quantise to the same 2 bits per channel, so a correctly drawn image is
+    identical byte for byte. Anything less than an exact match is a bug worth
+    seeing, not noise worth tolerating.
+    """
+    ih = len(expected)
+    iw = len(expected[0]) // 3
+    first = expected[0]
+    for y in range(len(rows) - ih + 1):
+        index = rows[y].find(first)
+        while index != -1:
+            if index % 3 == 0:
+                x = index // 3
+                if all(rows[y + dy][x * 3:(x + iw) * 3] == expected[dy]
+                       for dy in range(ih)):
+                    return (x, y)
+            index = rows[y].find(first, index + 1)
+    return None
+
+
+def diagnose_image(rows, expected, origin):
+    """Why the image did not match — the whole point of the art test.
+
+    "not equal" is useless; "every row is two pixels further right than the last"
+    names the bug. So this reports, in order: how much of the image is actually
+    there, where each row of it ended up, and — only if it fits well — which
+    classic transform the screen matches instead.
+    """
+    ih = len(expected)
+    iw = len(expected[0]) // 3
+    ox, oy = origin
+    if oy + ih > len(rows) or ox + iw > len(rows[0]) // 3:
+        return "the art rectangle falls outside the screen"
+    actual = [bytes(rows[oy + dy][ox * 3:(ox + iw) * 3]) for dy in range(ih)]
+
+    def pixels(image):
+        return [image[y][x * 3:x * 3 + 3] for y in range(len(image))
+                for x in range(len(image[0]) // 3)]
+
+    want = pixels(expected)
+    same = sum(1 for a, b in zip(want, pixels(actual)) if a == b)
+    notes = [f"{same}/{len(want)} pixels match at {origin}"]
+
+    # Where did each row of the image actually land? A row that is present but
+    # displaced says stride; a row that is absent says the pixels are wrong.
+    offsets = []
+    for dy in range(ih):
+        found = -1
+        for y in range(max(0, oy - 4), min(len(rows), oy + ih + 4)):
+            index = rows[y].find(expected[dy])
+            if index != -1 and index % 3 == 0:
+                found = index // 3
+                break
+        offsets.append(found)
+    placed = [(dy, x) for dy, x in enumerate(offsets) if x >= 0]
+    if len(placed) >= max(3, ih // 4):
+        steps = {b - a for (_, a), (_, b) in zip(placed, placed[1:])}
+        if steps and steps != {0}:
+            notes.append(f"{len(placed)}/{ih} rows are on screen but shifted "
+                         f"(row x offsets {[x for _, x in placed[:6]]}...), which "
+                         f"is what a wrong row stride looks like")
+        else:
+            notes.append(f"{len(placed)}/{ih} rows are intact at x={placed[0][1]}, "
+                         f"so the pixels are right and the position is not")
+    else:
+        notes.append(f"only {len(placed)}/{ih} rows appear anywhere on screen, so "
+                     f"the pixel data itself is wrong (or nothing was drawn)")
+
+    variants = {
+        "mirrored horizontally":
+            [b"".join(row[x * 3:x * 3 + 3] for x in range(iw - 1, -1, -1))
+             for row in expected],
+        "mirrored vertically": list(reversed(expected)),
+        "transposed (rows and columns swapped)":
+            [b"".join(expected[x][y * 3:y * 3 + 3] for x in range(min(ih, iw)))
+             for y in range(min(ih, iw))],
+    }
+    for name, variant in variants.items():
+        if len(variant) != ih or len(variant[0]) != iw * 3:
+            continue
+        score = sum(1 for a, b in zip(pixels(variant), pixels(actual)) if a == b)
+        # Only worth saying if it is a good fit, not merely better than a bad one.
+        if score > same and score * 2 > len(want):
+            notes.append(f"the screen matches '{name}' instead ({score}/{len(want)})")
+    return "; ".join(notes)
+
+
+# ----------------------------------------------------------------- reporting
+
+class Report(object):
+    def __init__(self):
+        self.checks = []
+        self.failures = 0
+
+    def check(self, name, ok, detail="", note=""):
+        """`detail` explains a failure and is printed only when one happens —
+        several call sites compute it with an expensive diagnosis, so it is
+        passed lazily as a callable where that matters. `note` is printed either
+        way, for the numbers worth reading on a pass."""
+        if not ok and callable(detail):
+            detail = detail()
+        elif callable(detail):
+            detail = ""
+        self.checks.append((name, ok, detail))
+        if not ok:
+            self.failures += 1
+        line = f"  [{'PASS' if ok else 'FAIL'}] {name}"
+        if note:
+            line += f"\n         {note}"
+        if not ok and detail:
+            line += f"\n         {detail}"
+        print(line, flush=True)
+        return ok
+
+    def section(self, title):
+        print(f"\n== {title}", flush=True)
+
+    def summary(self):
+        print(f"\nprotocol-test: {len(self.checks) - self.failures}/"
+              f"{len(self.checks)} checks passed", flush=True)
+        if self.failures:
+            print("protocol-test: FAILURES", flush=True)
+            for name, ok, detail in self.checks:
+                if not ok:
+                    print(f"  - {name}: {detail}", flush=True)
+        return 1 if self.failures else 0
+
+
+# --------------------------------------------------------------- the harness
+
+class Harness(object):
+    def __init__(self, args, report):
+        self.args = args
+        self.report = report
+        self.platform = args.platform
+        self.spec = PLATFORMS[args.platform]
+        self.bands = text_bands(self.spec["height"])
+        self.link = None
+        self.shot_index = 0
+        self._cleared = False
+        self.out_dir = args.out or os.path.join(
+            REPO_ROOT, "watch", "build", "protocol-test", args.platform)
+
+    # -------------------------------------------------------------- plumbing
+
+    def boot(self):
+        subprocess.run([os.path.join(SCRIPT_DIR, "pebble-emu"), "--kill"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"protocol-test: booting {self.platform} on :{self.args.port}",
+              flush=True)
+        result = subprocess.run(
+            [os.path.join(SCRIPT_DIR, "pebble-emu"), self.platform,
+             str(self.args.port)], timeout=300)
+        if result.returncode != 0:
+            raise SystemExit("protocol-test: the emulator did not boot")
+
+    def install(self):
+        pbw = os.path.join(REPO_ROOT, "watch", "build", "watch.pbw")
+        if not os.path.exists(pbw):
+            print("protocol-test: no watch/build/watch.pbw — building", flush=True)
+            subprocess.run(["pebble", "build"], cwd=os.path.join(REPO_ROOT, "watch"),
+                           check=True, timeout=900)
+        print("protocol-test: installing the app", flush=True)
+        # One retry: QEMU's serial port takes a single TCP client, and the
+        # connection this script used for the pre-install screenshot can still
+        # be closing when `pebble install` opens its own.
+        for attempt in (1, 2):
+            result = subprocess.run(
+                ["pebble", "install", "--qemu", f"localhost:{self.args.port}"],
+                cwd=os.path.join(REPO_ROOT, "watch"), timeout=600,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if result.returncode == 0:
+                break
+            print(result.stdout.decode("utf-8", "replace")[-2000:], flush=True)
+            if attempt == 2:
+                raise SystemExit("protocol-test: install failed")
+            time.sleep(5)
+        time.sleep(4)
+
+    def connect(self):
+        self.link = fp.PhoneLink("localhost", self.args.port,
+                                 verbose=self.args.verbose)
+        self.link.phone.log = self.link._log
+        self.link.connect()
+        return self.link
+
+    def disconnect(self):
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+            time.sleep(1.0)
+
+    def kill(self):
+        subprocess.run([os.path.join(SCRIPT_DIR, "pebble-emu"), "--kill"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ---------------------------------------------------------- screen + wait
+
+    def clear_screenshots(self):
+        """A stale numbered frame from an earlier run is worse than none: the
+        numbering shifts and the wrong picture gets read as evidence. Done
+        lazily, from the first shot(), so a run that never gets as far as the
+        emulator leaves the last good run's evidence alone."""
+        self._cleared = True
+        if os.path.isdir(self.out_dir):
+            for name in os.listdir(self.out_dir):
+                if name.endswith(".png"):
+                    os.remove(os.path.join(self.out_dir, name))
+
+    def shot(self, name):
+        if not self._cleared:
+            self.clear_screenshots()
+        rows = self.link.screenshot()
+        self.shot_index += 1
+        path = os.path.join(self.out_dir, f"{self.shot_index:02d}-{name}.png")
+        save_png(rows, path)
+        return rows
+
+    def settle(self, seconds=1.4):
+        """Let the watch redraw, answering anything it asks in the meantime."""
+        end = time.time() + seconds
+        while time.time() < end:
+            fields = self.link.wait_for_command(timeout=max(0.05,
+                                                            end - time.time()))
+            if fields is None:
+                continue
+            for message in self.link.phone.handle(fields):
+                self.link.send(message)
+
+    def status(self, **overrides):
+        """Push a complete STATUS and wait for the redraw."""
+        acked = self.link.push_status(**overrides)
+        self.settle()
+        return acked
+
+    def alive(self):
+        """The firmware NACKs an AppMessage addressed to an app that is not
+        running, so an ACK is proof the app is still the foreground app."""
+        return self.link.send(self.link.phone.status_fields(
+            self.link.phone.next_unsolicited_id()))
+
+    def baseline_state(self):
+        """Deliberately PAUSED: a PLAYING session ticks its position once a
+        second, so frames taken seconds apart would differ for reasons that
+        have nothing to do with the thing under test."""
+        self.link.phone.state = fp.PhoneState(
+            connected=True, playback_state=fp.PLAYBACK_PAUSED, volume_percent=40,
+            muted=False, title="Rubber Soul", device_name="Living Room",
+            position_seconds=12, duration_seconds=214, art_token=0)
+
+    def band_only(self, before, after, expected_band, name, tolerance=3):
+        """Assert the frame changed, and only inside `expected_band`."""
+        rows = changed_rows(before, after)
+        if not rows:
+            return self.report.check(name, False,
+                                     "the screen did not change at all")
+        lo, hi = self.bands[expected_band]
+        stray = [y for y in rows if not (lo - tolerance <= y < hi + tolerance)]
+        return self.report.check(
+            name, not stray,
+            "" if not stray else
+            f"rows {stray[:8]} changed outside the {expected_band} band "
+            f"{lo}..{hi} (all changed rows: {rows[0]}..{rows[-1]})")
+
+
+# --------------------------------------------------------------- pure checks
+
+def check_fake_phone_itself(report):
+    """§6.2 and §12.2 the watch cannot exercise.
+
+    Duplicate suppression needs two messages with the SAME request id, and the
+    watch never sends one — §6.1 makes its ids monotonic. So the only place that
+    rule can be asserted is against the phone directly. Same for the 1-bit
+    packing: on a colour platform the watch never asks for format 2.
+    """
+    report.section("fake-phone's own contract (no emulator involved)")
+
+    phone = fp.FakePhone(fp.PhoneState(volume_percent=40))
+    command = {fp.KEY_PROTOCOL_VERSION: 1, fp.KEY_MESSAGE_TYPE: fp.MSG_COMMAND,
+               fp.KEY_REQUEST_ID: 7, fp.KEY_COMMAND: fp.CMD_VOLUME_DELTA,
+               fp.KEY_ARGUMENT: 5}
+    phone.handle(command)
+    after_first = phone.state.volume_percent
+    phone.handle(dict(command))          # the same request id again
+    report.check("§6.2 a replayed request id moves the volume exactly once",
+                 after_first == 45 and phone.state.volume_percent == 45,
+                 f"volume went 40 -> {after_first} -> {phone.state.volume_percent}")
+
+    phone.handle({fp.KEY_PROTOCOL_VERSION: 1, fp.KEY_REQUEST_ID: 7,
+                  fp.KEY_COMMAND: fp.CMD_GET_STATUS})
+    replies = phone.handle({fp.KEY_PROTOCOL_VERSION: 1, fp.KEY_REQUEST_ID: 7,
+                            fp.KEY_COMMAND: fp.CMD_GET_STATUS})
+    report.check("§6.2 CMD_GET_STATUS is exempt from suppression",
+                 len(replies) == 1 and
+                 replies[0][fp.KEY_MESSAGE_TYPE].value == fp.MSG_STATUS)
+
+    phone = fp.FakePhone(fp.PhoneState(volume_percent=40))
+    replies = phone.handle({fp.KEY_PROTOCOL_VERSION: 1, fp.KEY_REQUEST_ID: 1,
+                            fp.KEY_COMMAND: fp.CMD_VOLUME_DELTA,
+                            fp.KEY_ARGUMENT: 500})
+    report.check("§3 a volume delta is clamped to +/-20",
+                 phone.state.volume_percent == 60,
+                 f"volume is {phone.state.volume_percent}, expected 60")
+
+    phone = fp.FakePhone(fp.PhoneState(duration_seconds=0))
+    replies = phone.handle({fp.KEY_PROTOCOL_VERSION: 1, fp.KEY_REQUEST_ID: 1,
+                            fp.KEY_COMMAND: fp.CMD_SEEK_DELTA,
+                            fp.KEY_ARGUMENT: 30})
+    report.check("§3 seeking live media fails cleanly and is still answered",
+                 len(replies) == 2 and
+                 replies[0][fp.KEY_ERROR_CODE].value == fp.ERROR_COMMAND_FAILED and
+                 replies[1][fp.KEY_MESSAGE_TYPE].value == fp.MSG_STATUS)
+
+    status = fp.FakePhone().status_fields(1)
+    required = {fp.KEY_CAST_CONNECTED, fp.KEY_PLAYBACK_STATE, fp.KEY_VOLUME_PERCENT,
+                fp.KEY_MUTED, fp.KEY_TITLE, fp.KEY_POSITION_SECONDS,
+                fp.KEY_DURATION_SECONDS, fp.KEY_DEVICE_NAME, fp.KEY_ERROR_CODE,
+                fp.KEY_ERROR_TEXT, fp.KEY_ART_TOKEN}
+    report.check("§6.4 a STATUS carries every phone -> watch status key",
+                 required <= set(status), f"missing {sorted(required - set(status))}")
+
+    # §12.2: 1bpp, MSB first, each row padded to a whole byte.
+    payload = fp.make_art_payload(12, 3, fp.ART_FORMAT_BW_1BIT)
+    report.check("§12.2 a 12px 1-bit row is padded out to 2 whole bytes",
+                 len(payload) == 2 * 3, f"payload is {len(payload)} bytes")
+    # Row 1 starts at the left edge of the border and the diagonal has already
+    # moved away from x=0 by then, so its leftmost pixel is set — and MSB-first
+    # means that lands in bit 7 of the row's first byte.
+    report.check("§12.2 the leftmost pixel of a row is the MSB of its first byte",
+                 (payload[2] >> 7) & 1 == 1,
+                 f"row 1 begins {payload[2]:#04x}")
+    report.check("§12.2 the padding bits past the last pixel of a row are zero",
+                 all(payload[row * 2 + 1] & 0x0F == 0 for row in range(3)),
+                 f"row tails are {[payload[r * 2 + 1] for r in range(3)]:}")
+
+    report.check("§0 the UUID matches watch/package.json",
+                 str(fp.APP_UUID) in open(
+                     os.path.join(REPO_ROOT, "watch", "package.json")).read())
+
+
+# ------------------------------------------------------------- screen checks
+
+def check_launch(h):
+    """README_ARCH.md §4 step 5 / §6.1 — opening the app asks for a snapshot.
+
+    Also the reason the app is restarted here rather than left as `pebble
+    install` launched it: see PhoneLink.relaunch_app().
+    """
+    h.report.section("the app asks for a snapshot as soon as it launches")
+    h.link.relaunch_app()
+    fields = h.link.wait_for_command(timeout=25)
+    if not h.report.check("the app sends a command on launch", fields is not None):
+        return
+    h.report.check("the launch command is CMD_GET_STATUS",
+                   fields.get(fp.KEY_COMMAND) == fp.CMD_GET_STATUS,
+                   f"got command {fields.get(fp.KEY_COMMAND)}")
+    h.report.check("§6.1 the first request id is 1",
+                   fields.get(fp.KEY_REQUEST_ID) == 1,
+                   f"got request id {fields.get(fp.KEY_REQUEST_ID)}")
+    h.report.check("§1 the launch command carries PROTOCOL_VERSION 1",
+                   fields.get(fp.KEY_PROTOCOL_VERSION) == 1)
+    h.baseline_state()
+    for message in h.link.phone.handle(fields):
+        h.link.send(message)
+    h.settle(2.0)
+    h.shot("launch-status")
+
+
+def check_status_renders(h):
+    """A STATUS reaches the screen, field by field."""
+    h.report.section("a STATUS renders (title, device, volume, state)")
+    h.baseline_state()
+    h.status()
+    base = h.shot("status-baseline")
+
+    for field, value, band_name, label in (
+            ("title", "Tomorrow Never Knows", "title", "TITLE"),
+            ("device_name", "Kitchen Speaker", "device", "DEVICE_NAME"),
+            ("volume_percent", 75, "volume", "VOLUME_PERCENT"),
+            ("playback_state", fp.PLAYBACK_BUFFERING, "state", "PLAYBACK_STATE")):
+        h.status(**{field: value})
+        shot = h.shot(f"status-{field}")
+        h.band_only(base, shot, band_name,
+                    f"{label} reaches the screen, in the {band_name} band only")
+        h.baseline_state()
+        h.status()
+        restored = h.shot(f"status-{field}-restored")
+        h.report.check(f"the baseline STATUS restores the screen exactly "
+                       f"after {label}", restored == base,
+                       f"{len(changed_rows(base, restored))} rows still differ")
+
+    h.baseline_state()
+    h.status(muted=True)
+    muted = h.shot("status-muted")
+    h.band_only(base, muted, "volume", "MUTED reaches the volume line")
+
+
+def check_playback_states(h):
+    """§4 — every state, plus disconnected, must look different."""
+    h.report.section("every §4 playback state, and disconnected, differ")
+    h.baseline_state()
+    frames = {}
+    for state in (fp.PLAYBACK_IDLE, fp.PLAYBACK_PLAYING, fp.PLAYBACK_PAUSED,
+                  fp.PLAYBACK_BUFFERING, fp.PLAYBACK_UNKNOWN):
+        h.status(connected=True, playback_state=state)
+        frames[fp.STATE_NAMES[state]] = h.shot(
+            f"state-{fp.STATE_NAMES[state].lower()}")
+    h.status(connected=False, playback_state=fp.PLAYBACK_PLAYING)
+    frames["DISCONNECTED"] = h.shot("state-disconnected")
+
+    # The state band only: a PLAYING session also ticks its clock, and a frame
+    # that differed only in the seconds digit would be a false pass.
+    names = sorted(frames)
+    duplicates = []
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if band(frames[a], h.bands["state"]) == band(frames[b],
+                                                         h.bands["state"]):
+                duplicates.append(f"{a} == {b}")
+    h.report.check("all six states render a distinct status line",
+                   not duplicates, ", ".join(duplicates))
+
+
+def check_error_and_recovery(h):
+    """§2 — an ERROR renders, and the STATUS after it clears the screen."""
+    h.report.section("an ERROR renders its text; the next STATUS clears it")
+    h.baseline_state()
+    h.status()
+    base = h.shot("error-before")
+
+    h.link.send(h.link.phone.error_fields(fp.ERROR_COMMAND_FAILED,
+                                          "Cast rejected it",
+                                          h.link.phone.next_unsolicited_id()))
+    h.settle()
+    errored = h.shot("error-shown")
+    h.band_only(base, errored, "state", "ERROR_TEXT reaches the status line")
+
+    h.status()
+    cleared = h.shot("error-cleared")
+    h.report.check("the STATUS after an ERROR restores the screen exactly",
+                   cleared == base,
+                   f"{len(changed_rows(base, cleared))} rows still differ")
+
+    # An ERROR with no ERROR_TEXT must still read as an error, not as silence.
+    h.link.send(h.link.phone.error_fields(fp.ERROR_NO_SESSION, "",
+                                          h.link.phone.next_unsolicited_id()))
+    h.settle()
+    blank = h.shot("error-no-text")
+    h.report.check("an ERROR with an empty ERROR_TEXT still changes the screen",
+                   band(blank, h.bands["state"]) != band(base, h.bands["state"]))
+    h.status()
+
+
+def check_version_mismatch(h):
+    """§6.7 — terminal for the command, not for the link."""
+    h.report.section("a protocol version that is not 1")
+    h.baseline_state()
+    h.status()
+    base = h.shot("version-before")
+
+    fields = h.link.phone.status_fields(h.link.phone.next_unsolicited_id())
+    fields[fp.KEY_PROTOCOL_VERSION] = fp.Uint8(2)
+    acked = h.link.send(fields)
+    h.settle()
+    h.report.check("the app accepts a version-2 message instead of dying", acked)
+    mismatch = h.shot("version-mismatch")
+    h.band_only(base, mismatch, "state",
+                "a version mismatch renders as an error line")
+
+    h.report.check("the app is still running after a version mismatch", h.alive())
+    h.status()
+    recovered = h.shot("version-recovered")
+    h.report.check("a version-1 STATUS clears the mismatch",
+                   recovered == base,
+                   f"{len(changed_rows(base, recovered))} rows still differ")
+
+
+def check_commands_round_trip(h):
+    """§3 + §6.3 — a button press becomes a command, and only the STATUS paints."""
+    h.report.section("a button press produces a command the phone can answer")
+    h.baseline_state()
+    h.status()
+    base = h.shot("command-before")
+    before_id = h.link.phone.last_seen_request_id
+
+    h.link.press("up")
+    fields = h.link.wait_for_command(timeout=8)
+    if not h.report.check("pressing UP sends a command", fields is not None):
+        return
+    h.report.check("UP is CMD_VOLUME_DELTA with a positive argument",
+                   fields.get(fp.KEY_COMMAND) == fp.CMD_VOLUME_DELTA and
+                   fields.get(fp.KEY_ARGUMENT, 0) > 0,
+                   f"got command {fields.get(fp.KEY_COMMAND)} "
+                   f"argument {fields.get(fp.KEY_ARGUMENT)}")
+    h.report.check("§6.1 the request id is monotonic",
+                   fields.get(fp.KEY_REQUEST_ID, 0) > before_id,
+                   f"{before_id} -> {fields.get(fp.KEY_REQUEST_ID)}")
+    h.report.check("§1 the command carries PROTOCOL_VERSION 1",
+                   fields.get(fp.KEY_PROTOCOL_VERSION) == 1)
+
+    for message in h.link.phone.handle(fields):
+        h.link.send(message)
+    h.settle()
+    after = h.shot("command-volume-up")
+    h.band_only(base, after, "volume",
+                "the volume the phone confirmed reaches the screen")
+    h.report.check("the phone applied +5 to the volume",
+                   h.link.phone.state.volume_percent == 45,
+                   f"volume is {h.link.phone.state.volume_percent}")
+
+    # §6.3: the watch paints only what a STATUS told it. Press again and DO NOT
+    # answer — the screen must not move on its own.
+    frozen_before = h.shot("command-unanswered-before")
+    h.link.press("up")
+    ignored = h.link.wait_for_command(timeout=8)
+    h.report.check("a second press is delivered too", ignored is not None)
+    time.sleep(2.0)
+    frozen_after = h.shot("command-unanswered-after")
+    h.report.check("§6.3 an unanswered press paints nothing optimistically",
+                   frozen_before == frozen_after,
+                   f"{len(changed_rows(frozen_before, frozen_after))} rows moved "
+                   f"with no STATUS to justify them")
+    h.report.check("§6.1 no request id ever went backwards",
+                   not h.link.phone.monotonicity_violations,
+                   str(h.link.phone.monotonicity_violations))
+
+
+def check_album_art(h):
+    """§12 — the headline case: does the artwork actually draw, and correctly?"""
+    h.report.section("album art (§12)")
+    spec = h.spec
+    fmt = (fp.ART_FORMAT_COLOR_8BIT if spec["color"] else fp.ART_FORMAT_BW_1BIT)
+
+    h.baseline_state()
+    h.status()
+    no_art = h.shot("art-before")
+
+    token = 0x51DE0001
+    h.link.phone.art_variant = 0
+    h.link.push_status(art_token=token)
+    request = h.link.wait_for_command(timeout=10, command=fp.CMD_GET_ART)
+    if not h.report.check("§12.1 a new ART_TOKEN makes the watch ask for art",
+                          request is not None):
+        return None
+
+    edge = request.get(fp.KEY_ARGUMENT, 0)
+    h.report.check("§12.1 the request asks for an edge in 1..64",
+                   1 <= edge <= fp.ART_MAX_EDGE, f"ARGUMENT is {edge}")
+    h.report.check("§12.1 the request names the format the watch can render",
+                   request.get(fp.KEY_ART_FORMAT) == fmt,
+                   f"ART_FORMAT is {request.get(fp.KEY_ART_FORMAT)}, "
+                   f"expected {fmt} for {h.platform}")
+    h.report.check("§12.1 the request carries the token it is asking about",
+                   request.get(fp.KEY_ART_TOKEN) == token,
+                   f"ART_TOKEN is {request.get(fp.KEY_ART_TOKEN)}")
+    h.report.check("the requested edge matches main.c's ART_EDGE for "
+                   f"{h.platform}", edge == spec["art_edge"],
+                   f"asked for {edge}, expected {spec['art_edge']}")
+
+    # §12.4's "a run of ART_CHUNK messages, ascending, one in flight" is only
+    # exercised if there is more than one. A 48x48 1-bit image is 288 bytes and
+    # would otherwise fit in a single chunk, so shrink the chunk size until the
+    # transfer is a real run. Smaller chunks are always legal: §12.3's 512 bytes
+    # is a ceiling the phone must stay under, not a size it must reach.
+    total = fp.art_payload_size(edge, edge, fmt)
+    if total <= h.link.phone.chunk_bytes:
+        h.link.phone.chunk_bytes = max(32, total // 3)
+    messages, _ = h.link.phone.art_chunk_messages(token, edge, fmt)
+    h.report.check("§12.4 the run is more than one chunk",
+                   len(messages) > 1,
+                   f"{len(messages)} chunk(s) for {total} bytes at "
+                   f"{h.link.phone.chunk_bytes} bytes each")
+    sent = h.link.send_all(messages)
+    h.report.check("every ART_CHUNK is acknowledged by the watch", sent)
+    h.settle(2.0)
+    drawn = h.shot("art-drawn")
+
+    payload = fp.make_art_payload(edge, edge, fmt, h.link.phone.art_variant)
+    expected = fp.decode_art_to_rgb(payload, edge, edge, fmt)
+    found = find_image(drawn, expected)
+    h.report.check(
+        "the artwork is on screen, pixel for pixel, unsheared and unmirrored",
+        found is not None,
+        lambda: diagnose_image(drawn, expected, art_origin(h.platform)),
+        note=(f"the {edge}x{edge} image matched exactly at {found}, where "
+              f"main.c's layout puts it ({art_origin(h.platform)})")
+        if found else "")
+
+    # §12.1 step 2: the same token again must not start a second transfer.
+    h.link.push_status(art_token=token)
+    repeat = h.link.wait_for_command(timeout=4, command=fp.CMD_GET_ART)
+    h.report.check("§12.1 an unchanged token does not refetch the image",
+                   repeat is None,
+                   "the watch asked for artwork it already holds")
+    return expected
+
+
+def check_art_token_change(h, previous_image):
+    """§12.3 — a track change part way through a transfer."""
+    h.report.section("a track change during an art transfer (§12.3)")
+    spec = h.spec
+    fmt = (fp.ART_FORMAT_COLOR_8BIT if spec["color"] else fp.ART_FORMAT_BW_1BIT)
+    edge = spec["art_edge"]
+
+    token_a, token_b = 0xA0A0A001, 0xB0B0B002
+    h.link.phone.art_variant = 1        # a different picture from the last one
+    h.link.push_status(art_token=token_a)
+    request = h.link.wait_for_command(timeout=10, command=fp.CMD_GET_ART)
+    if not h.report.check("the watch asks for the new track's artwork",
+                          request is not None):
+        return
+    messages, _ = h.link.phone.art_chunk_messages(token_a, edge, fmt)
+    if not h.report.check("the transfer to interrupt is more than one chunk",
+                          len(messages) > 1, f"{len(messages)} chunk(s)"):
+        return
+    half = max(1, len(messages) // 2)
+    h.link.send_all(messages[:half])
+
+    # The track changes: the rest of the run belongs to a different image.
+    h.link.phone.art_variant = 2
+    for message in messages[half:]:
+        message[fp.KEY_ART_TOKEN] = fp.Uint32(token_b)
+    h.link.send_all(messages[half:])
+    h.settle(2.0)
+    mid = h.shot("art-token-change")
+
+    if previous_image is not None:
+        h.report.check("the previous track's artwork is gone",
+                       find_image(mid, previous_image) is None,
+                       "the watch is still showing the old image")
+    partial = fp.decode_art_to_rgb(fp.make_art_payload(edge, edge, fmt, 1),
+                                   edge, edge, fmt)
+    expected = fp.decode_art_to_rgb(fp.make_art_payload(edge, edge, fmt, 2),
+                                    edge, edge, fmt)
+    h.report.check("no half-assembled image is drawn",
+                   find_image(mid, partial) is None and
+                   find_image(mid, expected) is None,
+                   "an image was drawn from a transfer that never completed")
+    h.report.check("the app is still running after the stale chunks", h.alive())
+
+    # And it must not be wedged: the token the stale chunks claimed is now real.
+    h.link.push_status(art_token=token_b)
+    request = h.link.wait_for_command(timeout=10, command=fp.CMD_GET_ART)
+    if not h.report.check("the watch still asks for the NEXT image "
+                          "(the transfer did not wedge)", request is not None):
+        return
+    messages, _ = h.link.phone.art_chunk_messages(
+        token_b, request.get(fp.KEY_ARGUMENT, edge),
+        request.get(fp.KEY_ART_FORMAT, fmt))
+    h.link.send_all(messages)
+    h.settle(2.0)
+    recovered = h.shot("art-after-token-change")
+    h.report.check("the next track's artwork draws normally",
+                   find_image(recovered, expected) is not None,
+                   lambda: diagnose_image(recovered, expected,
+                                          art_origin(h.platform)))
+
+
+def check_art_too_large(h):
+    """§12.3 — over ART_MAX_BYTES is refused, never truncated."""
+    h.report.section("an oversized art payload (§12.3 / §12.4)")
+    spec = h.spec
+    fmt = (fp.ART_FORMAT_COLOR_8BIT if spec["color"] else fp.ART_FORMAT_BW_1BIT)
+
+    h.link.push_status(art_token=0)          # drop whatever is on screen
+    h.settle(1.5)
+    before = h.shot("art-oversize-before")
+
+    # 70x70 in format 1 is 4900 bytes: over the 4096 ceiling, and a width the
+    # watch never asked for. The first chunk alone tells the watch the size.
+    h.link.phone.art_oversize = (70, 70) if spec["color"] else (200, 200)
+    h.link.push_status(art_token=0xDEAD0001)
+    request = h.link.wait_for_command(timeout=10, command=fp.CMD_GET_ART)
+    if not h.report.check("the watch asks for the oversized track's artwork",
+                          request is not None):
+        h.link.phone.art_oversize = None
+        return
+    oversize_w, oversize_h = h.link.phone.art_oversize
+    total = fp.art_payload_size(oversize_w, oversize_h, fmt)
+    h.report.check("the test really is sending an over-budget payload",
+                   total > fp.ART_MAX_BYTES,
+                   f"{oversize_w}x{oversize_h} is {total} B")
+    messages, _ = h.link.phone.art_chunk_messages(
+        0xDEAD0001, request.get(fp.KEY_ARGUMENT, 48), fmt)
+    h.link.send_all(messages[:1])
+    h.settle(2.0)
+    h.link.phone.art_oversize = None
+    after = h.shot("art-oversize-refused")
+
+    h.report.check("an oversized payload draws nothing at all",
+                   after == before,
+                   f"{len(changed_rows(before, after))} rows changed, so "
+                   f"something was drawn from a payload that must be refused")
+    h.report.check("the app is still running after refusing the payload",
+                   h.alive())
+    retry = h.link.wait_for_command(timeout=4, command=fp.CMD_GET_ART)
+    h.report.check("§12.3 the watch does not retry a payload that cannot shrink",
+                   retry is None, "the watch asked again for the same size")
+
+    # Refusing must not be terminal: a normal image afterwards still works.
+    edge = h.spec["art_edge"]
+    h.link.phone.art_variant = 0
+    h.link.push_status(art_token=0xC0DE0002)
+    request = h.link.wait_for_command(timeout=10, command=fp.CMD_GET_ART)
+    if not h.report.check("art still works after a refusal", request is not None):
+        return
+    messages, _ = h.link.phone.art_chunk_messages(
+        0xC0DE0002, request.get(fp.KEY_ARGUMENT, edge),
+        request.get(fp.KEY_ART_FORMAT, fmt))
+    h.link.send_all(messages)
+    h.settle(2.0)
+    recovered = h.shot("art-oversize-recovered")
+    expected = fp.decode_art_to_rgb(fp.make_art_payload(edge, edge, fmt, 0),
+                                    edge, edge, fmt)
+    h.report.check("a well-sized image after a refusal still draws",
+                   find_image(recovered, expected) is not None,
+                   lambda: diagnose_image(recovered, expected,
+                                          art_origin(h.platform)))
+
+
+def check_still_alive(h, watchface):
+    """The whole point of running on firmware: is the app still the app?"""
+    h.report.section("the app survived all of it")
+    h.report.check("the watch still ACKs an AppMessage for our UUID", h.alive())
+    h.link.push_status(art_token=0)
+    h.settle()
+    final = h.shot("final")
+    if watchface is not None:
+        h.report.check("the final screen is not the stock watchface",
+                       final != watchface,
+                       "the app died and the firmware fell back to the watchface")
+    # Not "the screen is not blank" — a dead app leaves a perfectly non-blank
+    # watchface. The assertion is that the app is still *reacting*: two STATUS
+    # messages differing only in the title must still move only the title band.
+    h.baseline_state()
+    h.status(title="Ending A")
+    first = h.shot("final-status-a")
+    h.status(title="Ending B")
+    second = h.shot("final-status-b")
+    h.band_only(first, second, "title",
+                "after everything, a STATUS still repaints the title and only it")
+
+
+# -------------------------------------------------------------------- driver
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Exercise the watch app's protocol handling on real firmware.")
+    parser.add_argument("--platform", default="basalt", choices=sorted(PLATFORMS))
+    parser.add_argument("--port", type=int, default=12344)
+    parser.add_argument("--no-boot", action="store_true",
+                        help="attach to an emulator that is already running")
+    parser.add_argument("--no-install", action="store_true",
+                        help="assume the app is already installed and running")
+    parser.add_argument("--keep", action="store_true",
+                        help="leave the emulator running when the suite ends")
+    parser.add_argument("--out", metavar="DIR", help="where to save screenshots")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    report = Report()
+    harness = Harness(args, report)
+    print(f"protocol-test: platform {args.platform}, screenshots -> "
+          f"{harness.out_dir}", flush=True)
+
+    check_fake_phone_itself(report)
+
+    watchface = None
+    try:
+        if not args.no_boot:
+            harness.boot()
+        if not args.no_install:
+            # The watchface, captured before the app exists, is the reference for
+            # "the app died and the firmware fell back". One TCP client at a
+            # time, so this connection is closed before `pebble install` opens
+            # its own.
+            harness.connect()
+            watchface = harness.shot("watchface")
+            harness.disconnect()
+            harness.install()
+        harness.connect()
+
+        check_launch(harness)
+        check_status_renders(harness)
+        check_playback_states(harness)
+        check_error_and_recovery(harness)
+        check_version_mismatch(harness)
+        check_commands_round_trip(harness)
+        art = check_album_art(harness)
+        check_art_token_change(harness, art)
+        check_art_too_large(harness)
+        check_still_alive(harness, watchface)
+    except KeyboardInterrupt:
+        report.check("the suite ran to completion", False, "interrupted")
+    except Exception as exc:                                  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        report.check("the suite ran to completion", False, repr(exc))
+    finally:
+        harness.disconnect()
+        if not args.keep:
+            harness.kill()
+
+    print(f"\nprotocol-test: screenshots in {harness.out_dir}", flush=True)
+    return report.summary()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

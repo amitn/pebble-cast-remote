@@ -117,8 +117,10 @@ display state, not an error.
    idempotent and always answered.
 3. **Commands are requests, not state changes.** The watch renders only what a `STATUS`
    told it. It never optimistically paints a button press.
-4. **A `STATUS` is a complete snapshot.** Every phone → watch key in §1 is present in it.
-   No partial updates, so the watch never merges stale fields.
+4. **A `STATUS` is a complete snapshot.** Every phone → watch key in §1 *that belongs to a
+   STATUS* is present in it — keys 10–17, 20, 21 and `ART_TOKEN` (18). The art transfer keys
+   (22–27) belong to `ART_CHUNK` and must never appear in a `STATUS`. No partial updates, so
+   the watch never merges stale fields.
 5. **Strings are truncated on a UTF-8 code point boundary,** never mid-sequence, and are
    measured in bytes including the terminating NUL.
 6. **Malformed input is answered, not fatal.** A missing or wrong-typed required key gets
@@ -418,10 +420,14 @@ decide — it renders whatever the watch asked for.
   This is what makes a track change during a transfer safe.
 - A gap in `ART_OFFSET`, a chunk that would overrun `ART_TOTAL_BYTES`, or a change of
   `ART_TOTAL_BYTES`/`ART_WIDTH`/`ART_HEIGHT` mid-transfer aborts the transfer and frees the
-  buffer. The watch may retry `CMD_GET_ART` at most twice per token, then gives up until the
+  buffer. So does an `ART_TOTAL_BYTES` that disagrees with the size its `ART_WIDTH`,
+  `ART_HEIGHT` and `ART_FORMAT` imply — a phone that miscomputes one of them would otherwise
+  see its artwork silently never appear, with nothing to point at. The watch may retry `CMD_GET_ART` at most twice per token, then gives up until the
   token changes — a permanently failing image must not become a permanent radio loop.
 - Artwork is decorative. Every state in §5.3 must render correctly with no image, and a failed
-  transfer is never an error the user sees — it just leaves the artwork blank.
+  transfer is never an error the user sees — it just leaves the artwork blank. This overrides
+  §6.7 for `ART_CHUNK` specifically: a chunk carrying the wrong `PROTOCOL_VERSION` aborts the
+  transfer silently rather than painting a version-mismatch error over a working session.
 - The transfer is not deduplicated by `REQUEST_ID`: `CMD_GET_ART` is idempotent, like
   `CMD_GET_STATUS`, and a retry must be answered rather than suppressed.
 - `app_message_open` must be sized for **one chunk plus headroom, not for the maximum**. The
@@ -440,6 +446,11 @@ decide — it renders whatever the watch asked for.
 | Value | Name | Meaning |
 |---:|---|---|
 | 7 | `ERROR_ART_TOO_LARGE` | Requested artwork exceeds `ART_MAX_BYTES` at the requested size |
+
+`ERROR_ART_TOO_LARGE` travels **phone → watch only**, like every other error code — the
+watch's only outbound message is a `COMMAND`, so it has no way to report one. When the *watch*
+computes an over-budget payload it refuses silently and simply draws no artwork, per §12.3;
+the code exists for the phone to say "I cannot encode this within your budget".
 
 ### 12.5 Required coverage
 

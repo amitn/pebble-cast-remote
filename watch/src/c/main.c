@@ -948,7 +948,22 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     message_type = scratch;
   }
 
-  /* §7: version mismatch is terminal for the command, not for the link. */
+  /* §7: version mismatch is terminal for the command, not for the link.
+     ART_CHUNK is exempt: §12.3 says a failed transfer is never an error the
+     user sees, so a chunk carrying the wrong version is dropped silently and
+     the transfer aborted. Checking the version before dispatching on the
+     message type - which is what this used to do - turned one bad chunk into
+     "Update phone app" painted over a perfectly good session. */
+  if (message_type == (uint32_t)MSG_ART_CHUNK &&
+      read_uint(dict_find(iter, (uint32_t)KEY_PROTOCOL_VERSION), &scratch) &&
+      scratch != (uint32_t)PROTOCOL_VERSION_VALUE) {
+    APP_LOG(APP_LOG_LEVEL_ERROR, "art chunk protocol version %u",
+            (unsigned int)scratch);
+    art_transfer_discard(&s_art);
+    free_art_buffer();
+    return;
+  }
+
   if (read_uint(dict_find(iter, (uint32_t)KEY_PROTOCOL_VERSION), &scratch) &&
       scratch != (uint32_t)PROTOCOL_VERSION_VALUE) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "protocol version %u", (unsigned int)scratch);

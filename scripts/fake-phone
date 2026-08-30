@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""fake-phone — the PHONE side of protocol/protocol.md, driven from a laptop.
+
+    scripts/fake-phone --qemu localhost:12344                 # serve: answer whatever is asked
+    scripts/fake-phone --qemu localhost:12344 --scenario art  # a scripted sequence
+    scripts/fake-phone --list-scenarios
+
+The emulator speaks the real Pebble protocol over a TCP serial port, and an
+AppMessage arriving on that port is indistinguishable to the watch app from one
+arriving over Bluetooth from the Android companion. So this script is a phone:
+it holds Cast state, answers every command in §3, and serves album art per §12.
+
+It exists because nothing else in this repo ever pushes a real STATUS or a real
+run of ART_CHUNKs at the watch. `watch/tests/test_protocol.c` exercises
+`protocol.c` against a synthetic harness, and `scripts/emulator-smoke` proves
+the app boots — neither one puts a byte of phone traffic on the wire.
+
+Two roles, deliberately kept apart:
+
+  * `FakePhone` is pure. State in, messages out, no sockets. `scripts/protocol-test`
+    calls it directly to assert things the watch cannot exercise (duplicate
+    suppression needs two identical request ids, and the watch never sends one).
+  * `PhoneLink` owns the connection: one socket, shared by AppMessage, the
+    screenshot service and QemuButton presses. QEMU's serial port accepts exactly
+    ONE TCP client, so `pebble screenshot` cannot run while this is connected —
+    screenshots go through `libpebble2.services.screenshot` on this same link.
+
+Must run under the interpreter pebble-tool is installed into; see
+`_reexec_under_pebble_interpreter()`, copied from `scripts/emu-button`.
+"""
+import argparse
+import os
+import queue
+import shutil
+import socket
+import sys
+import threading
+import time
+import uuid
+
+
+def _reexec_under_pebble_interpreter():
+    """pebble-tool lives in its own venv, so `python3` here usually cannot import
+    libpebble2. Re-exec under the interpreter the `pebble` console script uses, so
+    this works however it is invoked - including from other scripts."""
+    if __name__ != "__main__":
+        return  # imported as a module: the importer chose the interpreter
+    if os.environ.get("FAKE_PHONE_REEXEC"):
+        return
+    pebble = shutil.which("pebble")
+    if not pebble:
+        return
+    try:
+        with open(pebble) as handle:
+            shebang = handle.readline().strip()
+    except OSError:
+        return
+    if not shebang.startswith("#!"):
+        return
+    interpreter = shebang[2:].strip()
+    if not interpreter or not os.path.exists(interpreter):
+        return
+    if os.path.realpath(interpreter) == os.path.realpath(sys.executable):
+        return
+    os.environ["FAKE_PHONE_REEXEC"] = "1"
+    os.execv(interpreter, [interpreter, os.path.abspath(__file__)] + sys.argv[1:])
+
+
+try:
+    import libpebble2  # noqa: F401
+except ImportError:
+    _reexec_under_pebble_interpreter()
+
+try:
+    from libpebble2.communication import PebbleConnection
+    from libpebble2.communication.transports.qemu import (QemuTransport,
+                                                          MessageTargetQemu)
+    from libpebble2.communication.transports.qemu.protocol import QemuButton
+    from libpebble2.protocol.apps import (AppRunState, AppRunStateStart,
+                                          AppRunStateStop)
+    from libpebble2.services.appmessage import (AppMessageService, Uint8, Uint32,
+                                                CString, ByteArray)
+    from libpebble2.services.screenshot import Screenshot
+except ImportError as exc:  # pragma: no cover - depends on the install
+    sys.exit(f"fake-phone: libpebble2 is not importable ({exc}). "
+             f"Run this under pebble-tool's interpreter.")
+
+# ----------------------------------------------------------------- protocol.md
+
+APP_UUID = uuid.UUID("0ebdd2a5-36fa-46c8-9bb5-f398e486a1be")   # §0
+PROTOCOL_VERSION = 1
+
+# §1 keys
+KEY_PROTOCOL_VERSION = 0
+KEY_MESSAGE_TYPE = 1
+KEY_REQUEST_ID = 2
+KEY_COMMAND = 3
+KEY_ARGUMENT = 4
+KEY_CAST_CONNECTED = 10
+KEY_PLAYBACK_STATE = 11
+KEY_VOLUME_PERCENT = 12
+KEY_MUTED = 13
+KEY_TITLE = 14
+KEY_POSITION_SECONDS = 15
+KEY_DURATION_SECONDS = 16
+KEY_DEVICE_NAME = 17
+KEY_ART_TOKEN = 18
+KEY_ERROR_CODE = 20
+KEY_ERROR_TEXT = 21
+KEY_ART_TOTAL_BYTES = 22
+KEY_ART_OFFSET = 23
+KEY_ART_DATA = 24
+KEY_ART_WIDTH = 25
+KEY_ART_HEIGHT = 26
+KEY_ART_FORMAT = 27
+
+# §2 message types
+MSG_COMMAND = 1
+MSG_STATUS = 2
+MSG_ACK = 3
+MSG_ERROR = 4
+MSG_ART_CHUNK = 5
+
+# §3 commands
+CMD_GET_STATUS = 1
+CMD_TOGGLE_PLAY_PAUSE = 2
+CMD_VOLUME_DELTA = 3
+CMD_TOGGLE_MUTE = 4
+CMD_SEEK_DELTA = 5
+CMD_GET_ART = 6
+
+# §4 playback states
+PLAYBACK_IDLE = 0
+PLAYBACK_PLAYING = 1
+PLAYBACK_PAUSED = 2
+PLAYBACK_BUFFERING = 3
+PLAYBACK_UNKNOWN = 4
+
+# §5 / §12.4 error codes
+ERROR_NONE = 0
+ERROR_VERSION_MISMATCH = 1
+ERROR_NO_SESSION = 2
+ERROR_NO_MEDIA = 3
+ERROR_COMMAND_FAILED = 4
+ERROR_UNSUPPORTED = 5
+ERROR_MALFORMED = 6
+ERROR_ART_TOO_LARGE = 7
+
+TITLE_MAX_BYTES = 60          # §1, including the NUL
+DEVICE_NAME_MAX_BYTES = 32
+ERROR_TEXT_MAX_BYTES = 48
+
+ART_MAX_EDGE = 64             # §12.3
+ART_MAX_BYTES = 4096
+ART_FORMAT_COLOR_8BIT = 1     # §12.2
+ART_FORMAT_BW_1BIT = 2
+
+# §12.3: "it sizes chunks against a 512-byte floor". A chunk message is ten
+# tuples of header plus the payload, so 400 bytes of ART_DATA keeps the whole
+# AppMessage comfortably under 512 without assuming the watch's inbox.
+DEFAULT_CHUNK_BYTES = 400
+
+STATE_NAMES = {PLAYBACK_IDLE: "IDLE", PLAYBACK_PLAYING: "PLAYING",
+               PLAYBACK_PAUSED: "PAUSED", PLAYBACK_BUFFERING: "BUFFERING",
+               PLAYBACK_UNKNOWN: "UNKNOWN"}
+
+
+def truncate_utf8(value, max_bytes_including_nul):
+    """§6.5 — truncate on a code point boundary, budget includes the NUL."""
+    if value is None:
+        return ""
+    budget = max_bytes_including_nul - 1
+    encoded = value.encode("utf-8")
+    if len(encoded) <= budget:
+        return value
+    return encoded[:budget].decode("utf-8", errors="ignore")
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+# ------------------------------------------------------------------- artwork
+
+def art_bytes_per_row(width, fmt):
+    if fmt == ART_FORMAT_COLOR_8BIT:
+        return width
+    if fmt == ART_FORMAT_BW_1BIT:
+        return (width + 7) // 8      # §12.2: rows padded to a whole byte
+    return 0
+
+
+def art_payload_size(width, height, fmt):
+    return art_bytes_per_row(width, fmt) * height
+
+
+def make_art_payload(width, height, fmt, variant=0):
+    """A deliberately unforgiving test image.
+
+    A flat colour would hide every bug this harness exists to find. The pattern
+    below makes each class of mistake visible on its own:
+
+      * a two-axis gradient (red rises with x, green with y) — a transpose swaps
+        the two channels, a mirror reverses one of them;
+      * a diagonal line — a wrong row stride shears it into a curve or a
+        staircase, which is the single most likely album-art bug (§12.2: the
+        wire packs rows to the byte, the GBitmap uses whatever stride it likes);
+      * an off-centre corner block — pins the orientation, since a gradient
+        alone is symmetric about its own centre;
+      * for 1bpp, a 4px checkerboard — reversing the bits within a byte shifts
+        every block by four pixels, which nothing else here would show.
+
+    `variant` (0, 1, 2 — identity, mirrored in x, mirrored in y) exists so that
+    two different ART_TOKENs produce visibly different pictures. Without it a
+    test for "the stale image is gone" would be satisfied by the stale image,
+    because every track would look identical.
+    """
+    def source(x, y):
+        if variant % 3 == 1:
+            return width - 1 - x, y
+        if variant % 3 == 2:
+            return x, height - 1 - y
+        return x, y
+
+    if fmt == ART_FORMAT_COLOR_8BIT:
+        out = bytearray()
+        for y0 in range(height):
+            for x0 in range(width):
+                x, y = source(x0, y0)
+                on_diagonal = abs(x - (y * width) // height) <= 1
+                border = x < 2 or y < 2 or x >= width - 2 or y >= height - 2
+                corner = 4 <= x < 12 and 4 <= y < 10
+                if border or on_diagonal:
+                    r = g = b = 3
+                elif corner:
+                    r, g, b = 0, 0, 3          # blue block: orientation marker
+                else:
+                    r = (x * 4) // width
+                    g = (y * 4) // height
+                    b = 0
+                out.append(0xC0 | (r << 4) | (g << 2) | b)   # §12.2 GColor8
+        return bytes(out)
+
+    if fmt == ART_FORMAT_BW_1BIT:
+        stride = art_bytes_per_row(width, fmt)
+        out = bytearray(stride * height)
+        for y0 in range(height):
+            for x0 in range(width):
+                x, y = source(x0, y0)
+                on_diagonal = abs(x - (y * width) // height) <= 1
+                border = x < 1 or y < 1 or x >= width - 1 or y >= height - 1
+                corner = 3 <= x < 11 and 3 <= y < 7
+                if on_diagonal:
+                    bit = 0
+                elif border or corner:
+                    bit = 1
+                else:
+                    bit = ((x // 4) + (y // 4)) % 2
+                if bit:
+                    # §12.2: MSB first, so x=0 is bit 7 of the first byte, and
+                    # the bits past the last pixel of a row stay zero.
+                    out[y0 * stride + (x0 >> 3)] |= 0x80 >> (x0 & 7)
+        return bytes(out)
+
+    raise ValueError(f"unknown ART_FORMAT {fmt}")
+
+
+def decode_art_to_rgb(payload, width, height, fmt):
+    """The image as the watch should end up showing it, in screenshot colours.
+
+    A basalt screenshot decodes each GColor8 byte to ((r*85, g*85, b*85)), and a
+    1-bit screenshot to 0/255, so this is directly comparable with what comes
+    back from the emulator — no tolerance, no resampling, exact bytes.
+    """
+    rows = []
+    stride = art_bytes_per_row(width, fmt)
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            if fmt == ART_FORMAT_COLOR_8BIT:
+                pixel = payload[y * stride + x]
+                row += bytes((((pixel >> 4) & 3) * 85, ((pixel >> 2) & 3) * 85,
+                              (pixel & 3) * 85))
+            else:
+                bit = (payload[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1
+                row += bytes((bit * 255,) * 3)
+        rows.append(bytes(row))
+    return rows
+
+
+# ------------------------------------------------------------------ the phone
+
+class PhoneState(object):
+    """Everything a STATUS reports (§6.4). Mutable; commands act on it."""
+
+    def __init__(self, connected=True, playback_state=PLAYBACK_PLAYING,
+                 volume_percent=40, muted=False, title="Rubber Soul",
+                 device_name="Living Room", position_seconds=12,
+                 duration_seconds=200, art_token=0):
+        self.connected = connected
+        self.playback_state = playback_state
+        self.volume_percent = volume_percent
+        self.muted = muted
+        self.title = title
+        self.device_name = device_name
+        self.position_seconds = position_seconds
+        self.duration_seconds = duration_seconds
+        self.art_token = art_token
+
+
+class FakePhone(object):
+    """The phone half of protocol.md. Pure: no sockets, no threads.
+
+    `handle()` takes the decoded watch → phone dictionary libpebble2 hands us and
+    returns the list of messages to send back, in order. Album art comes back as
+    a run of ART_CHUNK dicts in the same list, so a caller that wants to corrupt
+    the run part-way (a track change mid-transfer, §12.3) can edit the list
+    before it goes on the wire.
+    """
+
+    def __init__(self, state=None, chunk_bytes=DEFAULT_CHUNK_BYTES, log=None):
+        self.state = state or PhoneState()
+        self.chunk_bytes = chunk_bytes
+        self.log = log or (lambda message: None)
+        # §6.2: the last 8 request ids actually APPLIED.
+        self.applied_ids = []
+        # §6.1: the watch's ids must only ever go up. Violations are recorded
+        # rather than acted on, because the phone is not the watch's police —
+        # but protocol-test asserts the list is empty.
+        self.monotonicity_violations = []
+        self.last_seen_request_id = 0
+        self.commands_seen = []
+        self.unsolicited_id = 1000
+        # Set by a test to make the next CMD_GET_ART answer lie about its size.
+        self.art_oversize = None
+        # Which of make_art_payload()'s patterns this "track" has (see §12.3:
+        # two tokens must look different or a stale-image test proves nothing).
+        self.art_variant = 0
+
+    # ---------------------------------------------------------- message build
+
+    def status_fields(self, request_id, error_code=ERROR_NONE, error_text=""):
+        """§6.4 — a complete snapshot. Every phone → watch status key, always."""
+        s = self.state
+        return {
+            KEY_PROTOCOL_VERSION: Uint8(PROTOCOL_VERSION),
+            KEY_MESSAGE_TYPE: Uint8(MSG_STATUS),
+            KEY_REQUEST_ID: Uint32(request_id),
+            KEY_CAST_CONNECTED: Uint8(1 if s.connected else 0),
+            KEY_PLAYBACK_STATE: Uint8(s.playback_state),
+            KEY_VOLUME_PERCENT: Uint8(clamp(s.volume_percent, 0, 100)),
+            KEY_MUTED: Uint8(1 if s.muted else 0),
+            KEY_TITLE: CString(truncate_utf8(s.title, TITLE_MAX_BYTES)),
+            KEY_POSITION_SECONDS: Uint32(max(0, s.position_seconds)),
+            KEY_DURATION_SECONDS: Uint32(max(0, s.duration_seconds)),
+            KEY_DEVICE_NAME: CString(truncate_utf8(s.device_name,
+                                                   DEVICE_NAME_MAX_BYTES)),
+            KEY_ERROR_CODE: Uint8(error_code),
+            KEY_ERROR_TEXT: CString(truncate_utf8(error_text,
+                                                  ERROR_TEXT_MAX_BYTES)),
+            KEY_ART_TOKEN: Uint32(s.art_token),
+        }
+
+    def error_fields(self, error_code, error_text, request_id):
+        """A §2 ERROR. Always followed by a fresh STATUS — see handle()."""
+        fields = self.status_fields(request_id, error_code, error_text)
+        fields[KEY_MESSAGE_TYPE] = Uint8(MSG_ERROR)
+        return fields
+
+    def art_chunk_messages(self, token, edge, fmt):
+        """§12.4 — the whole run of ART_CHUNKs for one CMD_GET_ART.
+
+        Returns (messages, note). `note` is None on success or an error string
+        when the request could not be served, in which case `messages` is the
+        ERROR the phone sends instead.
+        """
+        edge = clamp(int(edge), 1, ART_MAX_EDGE)      # §12.3: clamped, not refused
+        if fmt not in (ART_FORMAT_COLOR_8BIT, ART_FORMAT_BW_1BIT):
+            return ([self.error_fields(ERROR_UNSUPPORTED, "Bad art format",
+                                       self.next_unsolicited_id())],
+                    f"unsupported ART_FORMAT {fmt}")
+
+        width = height = edge
+        if self.art_oversize:                          # test hook, see §12.3
+            width, height = self.art_oversize
+        total = art_payload_size(width, height, fmt)
+        if total > ART_MAX_BYTES:
+            # §12.3/§12.4: refused whole, never truncated. The watch is told by
+            # the geometry in the first chunk; a real phone would also send this
+            # ERROR, so send both and let the watch refuse the payload itself.
+            self.log(f"art {width}x{height} fmt {fmt} = {total} B > "
+                     f"{ART_MAX_BYTES}: ERROR_ART_TOO_LARGE")
+
+        payload = make_art_payload(width, height, fmt, self.art_variant)
+        messages = []
+        for offset in range(0, len(payload), self.chunk_bytes):
+            data = payload[offset:offset + self.chunk_bytes]
+            messages.append({
+                KEY_PROTOCOL_VERSION: Uint8(PROTOCOL_VERSION),
+                KEY_MESSAGE_TYPE: Uint8(MSG_ART_CHUNK),
+                KEY_REQUEST_ID: Uint32(self.next_unsolicited_id()),
+                KEY_ART_TOKEN: Uint32(token),
+                KEY_ART_TOTAL_BYTES: Uint32(len(payload)),
+                KEY_ART_WIDTH: Uint8(width),
+                KEY_ART_HEIGHT: Uint8(height),
+                KEY_ART_FORMAT: Uint8(fmt),
+                KEY_ART_OFFSET: Uint32(offset),        # §12.4: ascending
+                KEY_ART_DATA: ByteArray(data),
+            })
+        return messages, None
+
+    def next_unsolicited_id(self):
+        self.unsolicited_id += 1
+        return self.unsolicited_id
+
+    # -------------------------------------------------------------- dispatch
+
+    def handle(self, fields):
+        """One watch → phone message in, the list of replies out.
+
+        Mirrors §11's contract for the Kotlin `CommandRouter`, because the two
+        are implementations of the same paragraph of protocol.md.
+        """
+        version = fields.get(KEY_PROTOCOL_VERSION)
+        request_id = fields.get(KEY_REQUEST_ID)
+        command = fields.get(KEY_COMMAND)
+        argument = fields.get(KEY_ARGUMENT, 0)
+
+        if not isinstance(request_id, int):
+            return [self.error_fields(ERROR_MALFORMED, "No request id", 0),
+                    self.status_fields(0)]
+        self.commands_seen.append((request_id, command, argument))
+
+        # §6.1 — monotonic, starting at 1 and wrapping to 1, never 0.
+        if request_id == 0:
+            self.monotonicity_violations.append((self.last_seen_request_id, 0))
+        elif request_id <= self.last_seen_request_id:
+            self.monotonicity_violations.append(
+                (self.last_seen_request_id, request_id))
+        self.last_seen_request_id = request_id
+
+        if version != PROTOCOL_VERSION:
+            # §6.7 — terminal for the command, not for the link.
+            return [self.error_fields(ERROR_VERSION_MISMATCH, "Update the app",
+                                      request_id),
+                    self.status_fields(request_id)]
+
+        if not isinstance(command, int):
+            return [self.error_fields(ERROR_MALFORMED, "No command", request_id),
+                    self.status_fields(request_id)]
+
+        if command == CMD_GET_STATUS:
+            # §6.2 — exempt from dedup, always answered.
+            return [self.status_fields(request_id)]
+
+        if command == CMD_GET_ART:
+            # §12.3 — also exempt: a retry must be answered, not suppressed.
+            fmt = fields.get(KEY_ART_FORMAT, ART_FORMAT_COLOR_8BIT)
+            token = fields.get(KEY_ART_TOKEN, self.state.art_token)
+            messages, note = self.art_chunk_messages(token, argument, fmt)
+            if note:
+                self.log(f"art request refused: {note}")
+            return messages
+
+        # Everything below is state-changing, so §6.2 applies.
+        if request_id in self.applied_ids:
+            self.log(f"duplicate request {request_id}: no second side effect")
+            return [self.status_fields(request_id)]
+
+        error = None
+        if command == CMD_TOGGLE_PLAY_PAUSE:
+            self.state.playback_state = (
+                PLAYBACK_PAUSED if self.state.playback_state == PLAYBACK_PLAYING
+                else PLAYBACK_PLAYING)
+        elif command == CMD_VOLUME_DELTA:
+            delta = clamp(int(argument), -20, 20)          # §3
+            self.state.volume_percent = clamp(
+                self.state.volume_percent + delta, 0, 100)
+            self.state.muted = False if delta > 0 else self.state.muted
+        elif command == CMD_TOGGLE_MUTE:
+            self.state.muted = not self.state.muted
+        elif command == CMD_SEEK_DELTA:
+            delta = clamp(int(argument), -300, 300)        # §3
+            if self.state.duration_seconds == 0:
+                error = (ERROR_COMMAND_FAILED, "Live media: cannot seek")
+            else:
+                self.state.position_seconds = clamp(
+                    self.state.position_seconds + delta, 0,
+                    self.state.duration_seconds)
+        else:
+            error = (ERROR_UNSUPPORTED, "Unknown command")
+
+        self.applied_ids.append(request_id)
+        del self.applied_ids[:-8]
+
+        if error:
+            # §2 — an ERROR is always followed by a fresh STATUS.
+            return [self.error_fields(error[0], error[1], request_id),
+                    self.status_fields(request_id)]
+        return [self.status_fields(request_id)]
+
+
+# --------------------------------------------------------------- the transport
+
+class PhoneLink(object):
+    """One socket, doing everything: AppMessage, screenshots and button presses.
+
+    QEMU's serial port takes a single TCP client, so `pebble screenshot --qemu`
+    and this cannot both be connected. Everything therefore rides on this one
+    `PebbleConnection`.
+
+    Incoming AppMessages are dispatched on libpebble2's reader thread, so the
+    handler only enqueues: answering there would block the very thread the ACK
+    for our reply has to arrive on.
+    """
+
+    BUTTONS = {"back": 0, "up": 1, "select": 2, "down": 3}
+
+    def __init__(self, host="localhost", port=12344, phone=None, verbose=True):
+        self.host = host
+        self.port = port
+        self.phone = phone or FakePhone(log=self._log if verbose else None)
+        self.verbose = verbose
+        self.connection = None
+        self.transport = None
+        self.appmessage = None
+        self.inbox = queue.Queue()
+        self._acks = {}
+        self._ack_lock = threading.Condition()
+
+    def _log(self, message):
+        if self.verbose:
+            print(f"fake-phone: {message}", flush=True)
+
+    # ------------------------------------------------------------- lifecycle
+
+    def connect(self, retries=10):
+        last = None
+        for _ in range(retries):
+            try:
+                self.transport = QemuTransport(self.host, self.port)
+                self.connection = PebbleConnection(self.transport)
+                self.connection.connect()
+                self.connection.run_async()
+                break
+            except Exception as exc:                   # noqa: BLE001
+                last = exc
+                time.sleep(1.0)
+        else:
+            raise RuntimeError(f"fake-phone: cannot reach {self.host}:{self.port}"
+                               f" ({last})")
+        self.appmessage = AppMessageService(self.connection)
+        self.appmessage.register_handler("appmessage", self._on_appmessage)
+        self.appmessage.register_handler("ack", self._on_ack)
+        self.appmessage.register_handler("nack", self._on_nack)
+        self._log(f"connected to {self.host}:{self.port}")
+        return self
+
+    def close(self):
+        """Really close the socket.
+
+        `PebbleConnection` has no close() of its own, and QEMU's serial port
+        serves exactly one client: a socket left open here means the next
+        `pebble install` connects, gets nothing, and times out. So shut the
+        socket down by hand and let the reader thread (a daemon) fall out.
+        """
+        try:
+            if self.appmessage is not None:
+                self.appmessage.shutdown()
+        except Exception:                              # noqa: BLE001
+            pass
+        transport = self.transport
+        if transport is not None and transport.socket is not None:
+            transport._connected = False
+            try:
+                transport.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                transport.socket.close()
+            except OSError:
+                pass
+        self.connection = None
+        self.transport = None
+        self.appmessage = None
+
+    def __enter__(self):
+        return self.connect()
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    # ------------------------------------------------------------- callbacks
+
+    def _on_appmessage(self, transaction_id, app_uuid, data):
+        if str(app_uuid).lower() != str(APP_UUID).lower():
+            self._log(f"ignoring message for {app_uuid}")
+            return
+        self.inbox.put(dict(data))
+
+    def _on_ack(self, transaction_id, app_uuid):
+        with self._ack_lock:
+            self._acks[transaction_id] = True
+            self._ack_lock.notify_all()
+
+    def _on_nack(self, transaction_id, app_uuid):
+        with self._ack_lock:
+            self._acks[transaction_id] = False
+            self._ack_lock.notify_all()
+
+    # ------------------------------------------------------------------- i/o
+
+    def send(self, fields, wait_ack=True, timeout=8.0):
+        """Push one message. Returns True on ACK, False on NACK/timeout.
+
+        A NACK is the firmware saying the app is not running, which makes this
+        the cheapest liveness check there is — better than a screenshot, which
+        cannot tell a dead app from a watchface that happens to look similar.
+        """
+        tid = self.appmessage.send_message(APP_UUID, fields)
+        if not wait_ack:
+            return True
+        deadline = time.time() + timeout
+        with self._ack_lock:
+            while tid not in self._acks:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    self._log(f"no ACK for transaction {tid}")
+                    return False
+                self._ack_lock.wait(remaining)
+            return self._acks.pop(tid)
+
+    def send_all(self, messages, wait_ack=True, gap=0.0):
+        """§12.4: chunks go out in ascending offset order, one in flight."""
+        ok = True
+        for message in messages:
+            ok = self.send(message, wait_ack=wait_ack) and ok
+            if gap:
+                time.sleep(gap)
+        return ok
+
+    def drain(self):
+        commands = []
+        while True:
+            try:
+                commands.append(self.inbox.get_nowait())
+            except queue.Empty:
+                return commands
+
+    def wait_for_command(self, timeout=8.0, command=None):
+        """Block until the watch sends a command (optionally a specific one)."""
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            try:
+                fields = self.inbox.get(timeout=remaining)
+            except queue.Empty:
+                return None
+            if command is None or fields.get(KEY_COMMAND) == command:
+                return fields
+
+    def serve_once(self, timeout=8.0):
+        """Answer one command. Returns the command dict, or None on timeout."""
+        fields = self.wait_for_command(timeout=timeout)
+        if fields is None:
+            return None
+        self._log(f"<- command {fields.get(KEY_COMMAND)} "
+                  f"arg {fields.get(KEY_ARGUMENT)} id {fields.get(KEY_REQUEST_ID)}")
+        for message in self.phone.handle(fields):
+            self.send(message)
+        return fields
+
+    def serve(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.serve_once(timeout=max(0.2, end - time.time()))
+
+    def push_status(self, **overrides):
+        for key, value in overrides.items():
+            setattr(self.phone.state, key, value)
+        return self.send(self.phone.status_fields(
+            self.phone.next_unsolicited_id()))
+
+    # --------------------------------------------------------- app lifetime
+
+    def stop_app(self):
+        """Close the watch app, as the phone's own launcher would."""
+        self.connection.send_packet(
+            AppRunState(command=0x02, data=AppRunStateStop(uuid=APP_UUID)))
+
+    def start_app(self):
+        self.connection.send_packet(
+            AppRunState(command=0x01, data=AppRunStateStart(uuid=APP_UUID)))
+
+    def relaunch_app(self, settle=2.5):
+        """Restart the app with this phone already connected.
+
+        `pebble install` launches the app itself, and the CMD_GET_STATUS the app
+        sends on launch (README_ARCH.md §4 step 5) then goes to pebble-tool's
+        connection, which does not answer it. The watch's outbox eventually
+        times out and paints "Phone unavailable" — twenty-odd seconds later,
+        landing in the middle of whatever test is running by then. Restarting
+        the app from here means that first command reaches a phone that answers
+        it, which is both the realistic sequence and a deterministic one.
+        """
+        self.stop_app()
+        time.sleep(settle)
+        self.start_app()
+
+    # ------------------------------------------------------------ the screen
+
+    def screenshot(self):
+        """RGB rows, straight off the framebuffer. Same socket as everything else."""
+        return Screenshot(self.connection).grab_image()
+
+    def save_screenshot(self, path):
+        import png
+        rows = self.screenshot()
+        png.from_array(rows, mode="RGB;8").save(path)
+        return rows
+
+    def press(self, button, hold_ms=120):
+        """A button press, so the watch generates a real command (see emu-button)."""
+        mask = 1 << self.BUTTONS[button]
+        self.transport.send_packet(QemuButton(state=mask),
+                                   target=MessageTargetQemu())
+        time.sleep(hold_ms / 1000.0)
+        self.transport.send_packet(QemuButton(state=0),
+                                   target=MessageTargetQemu())
+        time.sleep(0.3)
+
+
+# ------------------------------------------------------------------ scenarios
+
+def scenario_serve(link, args):
+    """Answer whatever the watch asks, indefinitely."""
+    link.push_status()
+    link.serve(args.duration)
+
+
+def scenario_playing(link, args):
+    """A plain playing session; press buttons and watch it respond."""
+    link.push_status(connected=True, playback_state=PLAYBACK_PLAYING,
+                     title="Norwegian Wood", device_name="Living Room",
+                     volume_percent=40, muted=False, position_seconds=12,
+                     duration_seconds=214)
+    link.serve(args.duration)
+
+
+def scenario_states(link, args):
+    """Every §4 playback state in turn, then the disconnected state."""
+    for state in (PLAYBACK_IDLE, PLAYBACK_PLAYING, PLAYBACK_PAUSED,
+                  PLAYBACK_BUFFERING, PLAYBACK_UNKNOWN):
+        link._log(f"state -> {STATE_NAMES[state]}")
+        link.push_status(connected=True, playback_state=state)
+        link.serve(2.5)
+    link._log("state -> disconnected")
+    link.push_status(connected=False)
+    link.serve(2.5)
+
+
+def scenario_error(link, args):
+    """§2: an ERROR, then the STATUS that clears it."""
+    link.push_status()
+    time.sleep(1.5)
+    link.send(link.phone.error_fields(ERROR_COMMAND_FAILED, "Cast rejected it",
+                                      link.phone.next_unsolicited_id()))
+    time.sleep(2.5)
+    link.push_status()
+    link.serve(args.duration)
+
+
+def scenario_version_mismatch(link, args):
+    """§6.7 — a message claiming a protocol version this revision is not."""
+    fields = link.phone.status_fields(link.phone.next_unsolicited_id())
+    fields[KEY_PROTOCOL_VERSION] = Uint8(2)
+    link.send(fields)
+    time.sleep(2.5)
+    link.push_status()
+    link.serve(args.duration)
+
+
+def scenario_art(link, args):
+    """§12 — publish a token and serve the transfer the watch asks for."""
+    link.push_status(art_token=0x51DE0001)
+    fields = link.wait_for_command(timeout=10, command=CMD_GET_ART)
+    if fields is None:
+        link._log("the watch never asked for artwork")
+        return
+    messages, _ = link.phone.art_chunk_messages(
+        fields.get(KEY_ART_TOKEN, link.phone.state.art_token),
+        fields.get(KEY_ARGUMENT, 48),
+        fields.get(KEY_ART_FORMAT, ART_FORMAT_COLOR_8BIT))
+    link.send_all(messages)
+    link.serve(args.duration)
+
+
+def scenario_art_token_change(link, args):
+    """§12.3 — the track changes half way through a transfer."""
+    link.push_status(art_token=0xA0A0A001)
+    fields = link.wait_for_command(timeout=10, command=CMD_GET_ART)
+    if fields is None:
+        link._log("the watch never asked for artwork")
+        return
+    edge = fields.get(KEY_ARGUMENT, 48)
+    fmt = fields.get(KEY_ART_FORMAT, ART_FORMAT_COLOR_8BIT)
+    messages, _ = link.phone.art_chunk_messages(0xA0A0A001, edge, fmt)
+    half = max(1, len(messages) // 2)
+    link.send_all(messages[:half])
+    link._log("track change mid-transfer: the rest of the run carries a new token")
+    for message in messages[half:]:
+        message[KEY_ART_TOKEN] = Uint32(0xB0B0B002)
+    link.send_all(messages[half:])
+    time.sleep(1.0)
+    link.push_status(art_token=0xB0B0B002)
+    link.serve(args.duration)
+
+
+def scenario_art_too_large(link, args):
+    """§12.3 — a payload over ART_MAX_BYTES must be refused, not truncated."""
+    link.phone.art_oversize = (70, 70)     # 4900 B in format 1
+    link.push_status(art_token=0xDEAD0001)
+    fields = link.wait_for_command(timeout=10, command=CMD_GET_ART)
+    if fields is None:
+        link._log("the watch never asked for artwork")
+        return
+    messages, _ = link.phone.art_chunk_messages(
+        fields.get(KEY_ART_TOKEN, link.phone.state.art_token),
+        fields.get(KEY_ARGUMENT, 48),
+        fields.get(KEY_ART_FORMAT, ART_FORMAT_COLOR_8BIT))
+    link.send_all(messages[:1])
+    link.phone.art_oversize = None
+    link.serve(args.duration)
+
+
+def scenario_art_bad_version(link, args):
+    """A KNOWN DIVERGENCE, kept as a one-command repro. See TESTING.md.
+
+    One ART_CHUNK in the run carries PROTOCOL_VERSION 2. main.c checks the
+    version before it dispatches on MESSAGE_TYPE, so the chunk is handled as a
+    §6.7 version mismatch: the watch paints "Update phone app" over a session
+    that is working perfectly, and the transfer dies silently. §12.3 says the
+    opposite — "a failed transfer is never an error the user sees ... it just
+    leaves the artwork blank". Run it and look at the screen.
+    """
+    link.push_status(art_token=0x1234BAD1)
+    fields = link.wait_for_command(timeout=10, command=CMD_GET_ART)
+    if fields is None:
+        link._log("the watch never asked for artwork")
+        return
+    messages, _ = link.phone.art_chunk_messages(
+        fields.get(KEY_ART_TOKEN, link.phone.state.art_token),
+        fields.get(KEY_ARGUMENT, 48),
+        fields.get(KEY_ART_FORMAT, ART_FORMAT_COLOR_8BIT))
+    messages[0][KEY_PROTOCOL_VERSION] = Uint8(2)
+    link._log("sending chunk 0 with PROTOCOL_VERSION 2")
+    link.send_all(messages)
+    link.serve(args.duration)
+
+
+def scenario_live(link, args):
+    """Live media: §3 says a seek must fail cleanly, not crash."""
+    link.push_status(duration_seconds=0, position_seconds=0,
+                     title="Radio Paradise", playback_state=PLAYBACK_PLAYING)
+    link.serve(args.duration)
+
+
+SCENARIOS = {
+    "serve": scenario_serve,
+    "playing": scenario_playing,
+    "states": scenario_states,
+    "error": scenario_error,
+    "version-mismatch": scenario_version_mismatch,
+    "art": scenario_art,
+    "art-token-change": scenario_art_token_change,
+    "art-too-large": scenario_art_too_large,
+    "art-bad-version": scenario_art_bad_version,
+    "live": scenario_live,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Pretend to be the phone half of protocol/protocol.md.")
+    parser.add_argument("--qemu", metavar="HOST:PORT", default="localhost:12344",
+                        help="QEMU Pebble protocol port (default localhost:12344)")
+    parser.add_argument("--scenario", default="serve", choices=sorted(SCENARIOS),
+                        help="scripted sequence to run (default: serve)")
+    parser.add_argument("--list-scenarios", action="store_true")
+    parser.add_argument("--duration", type=float, default=60.0, metavar="SECONDS",
+                        help="how long the serving phase runs")
+    parser.add_argument("--screenshot", metavar="PATH",
+                        help="save a screenshot when the scenario finishes")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    if args.list_scenarios:
+        for name in sorted(SCENARIOS):
+            doc = (SCENARIOS[name].__doc__ or "").strip().splitlines()[0]
+            print(f"{name:20s} {doc}")
+        return 0
+
+    host, _, port = args.qemu.partition(":")
+    link = PhoneLink(host or "localhost", int(port or 12344),
+                     verbose=not args.quiet)
+    link.phone.log = link._log
+    with link:
+        SCENARIOS[args.scenario](link, args)
+        if args.screenshot:
+            link.save_screenshot(args.screenshot)
+            print(f"fake-phone: screenshot -> {args.screenshot}")
+        if link.phone.monotonicity_violations:
+            print("fake-phone: REQUEST_ID went backwards: "
+                  f"{link.phone.monotonicity_violations}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
