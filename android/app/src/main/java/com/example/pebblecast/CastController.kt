@@ -250,9 +250,25 @@ class CastController(private val context: Context) : CastCommands {
      * and the fallback below must not be the answer forever if it is asked too early once.
      */
     private val routeSelector: MediaRouteSelector
-        get() = runCatching { castContext.mergedSelector }.getOrNull() ?: fallbackSelector
+        get() {
+            val merged = runCatching { castContext.mergedSelector }.getOrNull()
+            // An *empty* merged selector is worse than no selector: addCallback with it
+            // requests discovery of nothing, so MediaRouter never learns a single route and
+            // getRoutes() returns only the phone's own. It comes back empty before CastContext
+            // has finished wiring up its session provider, which is exactly when a service
+            // handling a watch message is likely to ask.
+            return if (merged == null || merged.isEmpty) fallbackSelector else merged
+        }
 
     /** Used only if [routeSelector] is asked before `CastContext` can answer. */
+    /**
+     * The Default Media Receiver's own category, used when [routeSelector] has nothing better.
+     *
+     * On its own this is not enough — see [startDiscovery]. A route matches this category only
+     * once *application availability* has been resolved for that receiver ID on that device,
+     * and that resolution is something an active scan does and a passive discovery request does
+     * not.
+     */
     private val fallbackSelector: MediaRouteSelector by lazy {
         MediaRouteSelector.Builder()
             .addControlCategory(
@@ -291,7 +307,15 @@ class CastController(private val context: Context) : CastCommands {
             mediaRouter.addCallback(
                 routeSelector,
                 discoveryCallback,
-                MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY,
+                // ACTIVE_SCAN, not just REQUEST_DISCOVERY. This is the difference between the
+                // picker working and the picker sitting on "Scanning..." forever: a passive
+                // discovery request publishes routes but leaves per-device application
+                // availability unresolved, so every route fails matchesSelector against a
+                // categoryForCast(...) selector. An active scan resolves it. It is what the
+                // Cast button's own dialog does while it is open, and it is expensive — which
+                // is the entire reason §13.3 rule 5 exists and this is torn down on idle.
+                MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or
+                    MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN,
             )
             discovering = true
         }
@@ -332,7 +356,11 @@ class CastController(private val context: Context) : CastCommands {
         // seen and how many survived the filter separates "discovery found nothing" from
         // "the filter rejected everything", which is exactly the bug this line was added for.
         if (matching.isEmpty()) {
-            Log.d(TAG, "no cast routes: ${all.size} known, 0 matched the selector")
+            Log.d(
+                TAG,
+                "no cast routes: ${all.size} known, 0 matched; " +
+                    "selector empty=${selector.isEmpty} categories=${selector.controlCategories.size}",
+            )
         }
         return matching.sortedWith(compareBy({ it.name }, { it.id }))
     }
