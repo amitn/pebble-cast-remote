@@ -164,10 +164,46 @@ static AppTimer *s_picker_timer;
    scanning once the window closes and the timer is cancelled. */
 #define PICKER_POLL_MS 2000
 
+/* Does this platform actually have a touchscreen?
+ *
+ * There is no PBL_TOUCH capability define. What the SDK does instead is stub
+ * the whole touch API as function-like macros on the watches without one:
+ *
+ *     #define touch_service_subscribe(...) (0)
+ *
+ * so testing for the macro is the question. It also has to be asked, rather
+ * than ignored: with the calls preprocessed away the handler below becomes
+ * unreferenced and the build warns.
+ *
+ * emery, flint and gabbro have the real API; aplite, basalt, chalk and
+ * diorite are stubs.
+ */
+#ifdef touch_service_subscribe
+#define CAST_REMOTE_HAS_TOUCH 0
+#else
+#define CAST_REMOTE_HAS_TOUCH 1
+#endif
+
+#if CAST_REMOTE_HAS_TOUCH
+/* A tap on the remote screen's device row opens the picker, for the watches
+   that have a touchscreen. Long BACK does the same thing and is the only way
+   in on the ones that do not, so neither is load-bearing on its own. */
+static int16_t s_touch_down_x;
+static int16_t s_touch_down_y;
+static bool s_touch_down_valid;
+
+/* How far a finger may travel and still count as a tap rather than a swipe.
+   Generous, because the target is a text row on a small screen and a missed
+   tap is a worse outcome than an over-eager one — the picker costs one BACK
+   press to leave. */
+#define TOUCH_TAP_SLOP 12
+#endif /* CAST_REMOTE_HAS_TOUCH */
+
 static void render(void);
 static void send_get_art(void);
 static void send_command(uint8_t command, int32_t argument);
 static void picker_schedule_poll(void);
+static void picker_open(void);
 static void apply_layout(bool with_art);
 
 /* ---------------------------------------------------------------- art memory */
@@ -681,6 +717,70 @@ static void send_get_art(void) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "art outbox_send failed");
   }
 }
+
+/* ------------------------------------------------------------------- touch */
+#if CAST_REMOTE_HAS_TOUCH
+
+/* The tap target for "change device": the device-name row, grown vertically so
+   a finger aimed at a one-line text layer does not have to be precise. */
+static bool touch_hits_device_row(int16_t x, int16_t y) {
+  if (s_device_layer == NULL) {
+    return false;
+  }
+  GRect frame = layer_get_frame(text_layer_get_layer(s_device_layer));
+  frame.origin.y -= 6;
+  frame.size.h += 12;
+  const GPoint point = GPoint(x, y);
+  return grect_contains_point(&frame, &point);
+}
+
+/* Raw touch on the remote screen. The picker's own window is left alone: its
+   MenuLayer is driven by the system's touch-navigation bridge, which this app
+   opts into in init() (third-party apps are opt-out by default). */
+static void main_touch_handler(const TouchEvent *event, void *context) {
+  (void)context;
+  if (event == NULL || s_picker_open) {
+    return;
+  }
+  /* Contact that arrived while the interaction session was inactive — the
+     firmware has already decided it must not drive navigation. */
+  if (event->non_navigational) {
+    return;
+  }
+
+  switch (event->type) {
+    case TouchEvent_Touchdown:
+      s_touch_down_x = event->x;
+      s_touch_down_y = event->y;
+      s_touch_down_valid = touch_hits_device_row(event->x, event->y);
+      break;
+
+    case TouchEvent_Liftoff: {
+      if (!s_touch_down_valid) {
+        return;
+      }
+      s_touch_down_valid = false;
+      /* A swipe is not a tap: require the finger to land near where it fell,
+         and to lift inside the target it started in. */
+      const int16_t dx = (int16_t)(event->x - s_touch_down_x);
+      const int16_t dy = (int16_t)(event->y - s_touch_down_y);
+      if (dx > TOUCH_TAP_SLOP || dx < -TOUCH_TAP_SLOP ||
+          dy > TOUCH_TAP_SLOP || dy < -TOUCH_TAP_SLOP) {
+        return;
+      }
+      if (!touch_hits_device_row(event->x, event->y)) {
+        return;
+      }
+      picker_open();
+      break;
+    }
+
+    case TouchEvent_PositionUpdate:
+    default:
+      break;
+  }
+}
+#endif /* CAST_REMOTE_HAS_TOUCH */
 
 /* ----------------------------------------------------------- device picker */
 
@@ -1389,6 +1489,23 @@ static void init(void) {
   const uint32_t inbox = inbox_max < ART_INBOX_BYTES ? inbox_max : ART_INBOX_BYTES;
   app_message_open(inbox, 128);
 
+  /* Opt into the system touch-navigation bridge so the picker's MenuLayer can
+     be swiped and tapped. Third-party apps get no touch navigation at all
+     without this, even when the user has enabled it system-wide. Harmless on
+     a watch with no touchscreen. */
+#if CAST_REMOTE_HAS_TOUCH
+  app_touch_navigation_enable(true);
+  touch_service_subscribe(main_touch_handler, NULL);
+  s_touch_down_valid = false;
+  /* Logged because "is there a touchscreen?" is otherwise unanswerable from
+     here, and it decides whether tapping the device row is a real way in or
+     whether long BACK is the only one. */
+  APP_LOG(APP_LOG_LEVEL_INFO, "touch input %s",
+          touch_service_is_enabled() ? "enabled" : "unavailable");
+#else
+  APP_LOG(APP_LOG_LEVEL_INFO, "no touchscreen on this platform");
+#endif
+
   window_stack_push(s_window, true);
 
   /* README_ARCH.md §4 step 5: opening the watch app asks for a snapshot. */
@@ -1398,6 +1515,9 @@ static void init(void) {
 static void deinit(void) {
   cancel_tick();
   picker_cancel_poll();
+#if CAST_REMOTE_HAS_TOUCH
+  touch_service_unsubscribe();
+#endif
   app_message_deregister_callbacks();
   /* The wire buffer and the GBitmap are the only heap this app owns. Freed
      here as well as on every abort and token change, so a quit mid-transfer
