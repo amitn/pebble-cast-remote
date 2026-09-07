@@ -94,13 +94,24 @@ are in [`docs/pebble-on-arm64.md`](docs/pebble-on-arm64.md).
 
 ## Status
 
-The watch app runs on real Pebble firmware in the emulator on all seven platforms, and
-responds to button input. **Nothing has run on real hardware, and no byte has crossed
-Bluetooth or reached a Chromecast.** The unit suites cover protocol encoding, decoding,
-clamping, UTF-8 truncation, deduplication, command routing, album-art encoding and device-list
-bookkeeping; the emulator covers boot, layout and input. None of them covers Bluetooth, Cast discovery,
-session ownership or reconnection — see [`TESTING.md`](TESTING.md) §4 for the on-device plan
-and `android/app/README.md` for the third-party API assumptions still open.
+**This has run end to end on real hardware**: a Pebble Time 2 talking over Bluetooth to the
+companion on a Pixel 10 Pro (Android 17, API 37), driving real Cast devices. Confirmed on
+device: volume from the watch, the device picker listing the same devices the phone's Cast
+dialog shows, and joining a device that is already playing **without interrupting it**.
+
+Answered on hardware, having previously been open questions:
+
+- Cast discovery works at `targetSdk = 35` on Android 17 with no `ACCESS_LOCAL_NETWORK`.
+- `StatusPushService` starts from the background when the watch app opens, and holds a
+  `connectedDevice` foreground service without a `SecurityException`.
+- The exported `PebbleListenerService` really is bound by the Pebble/Core app.
+- Three defects only hardware could find: the Cast SDK's own media notification crashed the
+  app on every media load; `StatusPublisher` silently dropped the §13 keys; and passive
+  discovery never resolves the receiver-availability that route matching depends on.
+
+Still unverified on hardware: album art transfer, seek, mute, reconnection in different
+orders, two paired watches, and battery over a long session. See [`TESTING.md`](TESTING.md) §4
+for the full on-device plan and `android/app/README.md` for the API assumptions still open.
 
 ## Documents
 

@@ -28,6 +28,28 @@ android {
     // (34.0.0, 35.0.0, 37.0.0) and the default should not silently decide which one runs.
     buildToolsVersion = "37.0.0"
 
+    // A debug keystore committed to the repository, so every build of this app — yours, mine,
+    // and each CI runner's — is signed by the same key.
+    //
+    // Without it AGP generates a fresh ~/.android/debug.keystore per machine, and a GitHub
+    // runner is a fresh machine every time: two CI builds of the same commit are signed
+    // differently. Installing one over the other fails with
+    // INSTALL_FAILED_UPDATE_INCOMPATIBLE, so every user updating from a previous release has
+    // to uninstall first and loses their settings.
+    //
+    // The password is the Android-standard "android" and the key is NOT a secret: it signs
+    // debug builds, grants no capability, and is worthless to an attacker. A real release key
+    // belongs outside the repository, supplied to CI as a secret — that is a separate job from
+    // this one.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.example.pebblecast"
         minSdk = 24      // README_ARCH.md §2: Google's Cast integration guide lists API 24
