@@ -3,6 +3,7 @@ package com.example.pebblecast
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.annotation.MainThread
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
@@ -235,8 +236,24 @@ class CastController(private val context: Context) : CastCommands {
 
     private val mediaRouter: MediaRouter by lazy { MediaRouter.getInstance(context) }
 
-    /** Cast routes only — the same category the Cast button's dialog uses. */
-    private val routeSelector: MediaRouteSelector by lazy {
+    /**
+     * The selector the Cast button's own dialog uses.
+     *
+     * This must be `CastContext.getMergedSelector()` and not a hand-built one. Building it as
+     * `categoryForCast(DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)` looks equivalent and is not: that
+     * category matches a route only once the provider has resolved *application availability*
+     * for that specific receiver ID on that device, which is asynchronous and had not happened
+     * for any of them. The observed result was a picker stuck on "Scanning..." while the phone
+     * was publishing 29 routes — every one of them rejected by `matchesSelector`.
+     *
+     * Re-read on each use rather than cached: it throws before `CastContext` is initialised,
+     * and the fallback below must not be the answer forever if it is asked too early once.
+     */
+    private val routeSelector: MediaRouteSelector
+        get() = runCatching { castContext.mergedSelector }.getOrNull() ?: fallbackSelector
+
+    /** Used only if [routeSelector] is asked before `CastContext` can answer. */
+    private val fallbackSelector: MediaRouteSelector by lazy {
         MediaRouteSelector.Builder()
             .addControlCategory(
                 CastMediaControlIntent.categoryForCast(
@@ -304,10 +321,21 @@ class CastController(private val context: Context) : CastCommands {
      * no Cast category in practice, but they are what `getRoutes()` returns when nothing else
      * is around, and offering "Phone" as a Cast target would be a bug users would report.
      */
-    private fun discoveredRoutes(): List<MediaRouter.RouteInfo> =
-        mediaRouter.routes
-            .filter { it.isEnabled && !it.isDefaultOrBluetooth && it.matchesSelector(routeSelector) }
-            .sortedWith(compareBy({ it.name }, { it.id }))
+    private fun discoveredRoutes(): List<MediaRouter.RouteInfo> {
+        val selector = routeSelector
+        val all = mediaRouter.routes
+        val matching = all.filter {
+            it.isEnabled && !it.isDefaultOrBluetooth && it.matchesSelector(selector)
+        }
+        // An empty list is the one failure mode the watch cannot explain: it renders
+        // "Scanning..." forever and looks like a broken link. Saying how many routes were
+        // seen and how many survived the filter separates "discovery found nothing" from
+        // "the filter rejected everything", which is exactly the bug this line was added for.
+        if (matching.isEmpty()) {
+            Log.d(TAG, "no cast routes: ${all.size} known, 0 matched the selector")
+        }
+        return matching.sortedWith(compareBy({ it.name }, { it.id }))
+    }
 
     @MainThread
     override fun devices(): List<String> {
@@ -434,6 +462,8 @@ class CastController(private val context: Context) : CastCommands {
     }
 
     private companion object {
+        private const val TAG = "CastController"
+
         /** How long discovery stays on after the last request from the watch (§13.3 rule 5). */
         private const val DISCOVERY_IDLE_MS = 8_000L
 
