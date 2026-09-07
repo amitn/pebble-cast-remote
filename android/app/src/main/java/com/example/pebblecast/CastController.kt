@@ -1,12 +1,19 @@
 package com.example.pebblecast
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import androidx.annotation.MainThread
+import androidx.mediarouter.media.MediaRouteSelector
+import androidx.mediarouter.media.MediaRouter
 import com.example.pebblecast.protocol.CastCommands
 import com.example.pebblecast.protocol.CastSnapshot
 import com.example.pebblecast.protocol.Clamp
 import com.example.pebblecast.protocol.PlaybackState
 import com.example.pebblecast.protocol.PlayerStateMapper
+import com.google.android.gms.cast.CastDevice
+import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -66,6 +73,16 @@ class CastController(private val context: Context) : CastCommands {
 
     @MainThread
     override fun togglePlayPause(): Result<Unit> = runCatching {
+        // A device joined through DeviceLink is driven through the media namespace of
+        // whatever application is already running on it, not through a session this app owns
+        // (protocol.md §13). Checked first: when both exist, the joined device is the one the
+        // user picked on the watch.
+        if (joinedDevice) {
+            val playing = PlayerStateMapper.fromCastPlayerState(DeviceLink.playerState) ==
+                PlaybackState.PLAYING
+            (if (playing) DeviceLink.pause() else DeviceLink.play()).getOrThrow()
+            return@runCatching
+        }
         val media = client ?: error("No controllable Cast media session")
         // `RemoteMediaClient.getPlayerState()` (checked with javap against
         // play-services-cast-framework 21.2.0) returns PLAYER_STATE_IDLE when there is no
@@ -85,6 +102,14 @@ class CastController(private val context: Context) : CastCommands {
 
     @MainThread
     override fun changeVolume(deltaPercent: Int): Result<Unit> = runCatching {
+        // Device volume: a receiver-level operation that does not go through the running
+        // application, so it works even on a receiver whose media protocol this app cannot
+        // read, and it never disturbs what is playing.
+        if (joinedDevice) {
+            DeviceLink.setVolume((DeviceLink.volume + deltaPercent / 100.0).coerceIn(0.0, 1.0))
+                .getOrThrow()
+            return@runCatching
+        }
         val active = session ?: error("No Cast session")
         // The router already clamped the delta to +/-20 (protocol.md §3); this clamps the
         // resulting absolute level, which is a separate requirement (README_ARCH.md §9).
@@ -99,6 +124,10 @@ class CastController(private val context: Context) : CastCommands {
 
     @MainThread
     override fun toggleMute(): Result<Unit> = runCatching {
+        if (joinedDevice) {
+            DeviceLink.setMute(!DeviceLink.isMute).getOrThrow()
+            return@runCatching
+        }
         val active = session ?: error("No Cast session")
         // `isMute(): boolean throws IllegalStateException` / `setMute(boolean) throws
         // IOException, IllegalStateException` — again both inside the runCatching.
@@ -120,6 +149,18 @@ class CastController(private val context: Context) : CastCommands {
      */
     @MainThread
     override fun seek(deltaSeconds: Int): Result<Unit> = runCatching {
+        if (joinedDevice) {
+            // Same policy as an owned session (§3): saturate into [0, duration] and refuse
+            // live or unknown-length media rather than guessing. Clamp.seekTargetMs is the
+            // pure-JVM implementation both paths share, so the two cannot drift.
+            val targetMs = Clamp.seekTargetMs(
+                DeviceLink.positionMs,
+                DeviceLink.durationMs,
+                deltaSeconds,
+            ) ?: error("Live media cannot be seeked")
+            DeviceLink.seekTo(targetMs).getOrThrow()
+            return@runCatching
+        }
         val media = client ?: error("No controllable Cast media session")
 
         // Same source as snapshot()'s durationSeconds on purpose: the watch clamps its UI against
@@ -164,6 +205,11 @@ class CastController(private val context: Context) : CastCommands {
      */
     @MainThread
     override fun snapshot(): CastSnapshot {
+        // A device joined through DeviceLink outranks any session this app owns: it is what the
+        // user picked on the watch, and it is the thing the buttons are driving.
+        if (DeviceLink.isConnected) {
+            return joinedSnapshot()
+        }
         val active = session
         val media = active?.remoteMediaClient
         val info = media?.mediaInfo
@@ -210,6 +256,38 @@ class CastController(private val context: Context) : CastCommands {
         )
     }
 
+    /**
+     * The snapshot for a device joined rather than owned (protocol.md §13).
+     *
+     * `playbackState` is IDLE rather than UNKNOWN when there is no media channel: UNKNOWN means
+     * "a Cast state this revision does not model" (§4), whereas a receiver running a
+     * proprietary protocol is a state we understand perfectly well — we simply cannot read its
+     * media. The volume is still live, because volume is a device operation.
+     */
+    @MainThread
+    private fun joinedSnapshot(): CastSnapshot {
+        val info = DeviceLink.mediaInfo
+        return CastSnapshot(
+            connected = true,
+            deviceName = DeviceLink.deviceName,
+            playbackState = if (DeviceLink.hasMediaChannel) {
+                PlayerStateMapper.fromCastPlayerState(DeviceLink.playerState)
+            } else {
+                PlaybackState.IDLE
+            },
+            volumePercent = (DeviceLink.volume * 100).roundToInt().coerceIn(0, 100),
+            muted = DeviceLink.isMute,
+            title = info?.metadata?.getString(MediaMetadata.KEY_TITLE).orEmpty(),
+            positionSeconds = (DeviceLink.positionMs / 1000L).coerceAtLeast(0L),
+            durationSeconds = (DeviceLink.durationMs / 1000L).coerceAtLeast(0L),
+            artToken = artToken(),
+        )
+    }
+
+    /** True while the watch is driving a device joined through [DeviceLink] rather than a session. */
+    private val joinedDevice: Boolean
+        @MainThread get() = DeviceLink.isConnected
+
     // ---------------------------------------------------------------- album art (§12)
 
     /**
@@ -226,6 +304,173 @@ class CastController(private val context: Context) : CastCommands {
      * Never throws: it is read from inside [snapshot], which protocol.md §6.4 requires to be
      * producible in every state.
      */
+    // ---- protocol.md §13 device enumeration -------------------------------------------
+
+    private val mediaRouter: MediaRouter by lazy { MediaRouter.getInstance(context) }
+
+    /**
+     * The selector the Cast button's own dialog uses.
+     *
+     * This must be `CastContext.getMergedSelector()` and not a hand-built one. Building it as
+     * `categoryForCast(DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)` looks equivalent and is not: that
+     * category matches a route only once the provider has resolved *application availability*
+     * for that specific receiver ID on that device, which is asynchronous and had not happened
+     * for any of them. The observed result was a picker stuck on "Scanning..." while the phone
+     * was publishing 29 routes — every one of them rejected by `matchesSelector`.
+     *
+     * Re-read on each use rather than cached: it throws before `CastContext` is initialised,
+     * and the fallback below must not be the answer forever if it is asked too early once.
+     */
+    private val routeSelector: MediaRouteSelector
+        get() {
+            val merged = runCatching { castContext.mergedSelector }.getOrNull()
+            // An *empty* merged selector is worse than no selector: addCallback with it
+            // requests discovery of nothing, so MediaRouter never learns a single route and
+            // getRoutes() returns only the phone's own. It comes back empty before CastContext
+            // has finished wiring up its session provider, which is exactly when a service
+            // handling a watch message is likely to ask.
+            return if (merged == null || merged.isEmpty) fallbackSelector else merged
+        }
+
+    /** Used only if [routeSelector] is asked before `CastContext` can answer. */
+    /**
+     * The Default Media Receiver's own category, used when [routeSelector] has nothing better.
+     *
+     * On its own this is not enough — see [startDiscovery]. A route matches this category only
+     * once *application availability* has been resolved for that receiver ID on that device,
+     * and that resolution is something an active scan does and a passive discovery request does
+     * not.
+     */
+    private val fallbackSelector: MediaRouteSelector by lazy {
+        MediaRouteSelector.Builder()
+            .addControlCategory(
+                CastMediaControlIntent.categoryForCast(
+                    CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID
+                )
+            )
+            .build()
+    }
+
+    /**
+     * An empty callback whose only job is to exist.
+     *
+     * `MediaRouter` scans actively only while some callback is registered with
+     * `CALLBACK_FLAG_REQUEST_DISCOVERY`; the route list is read from [MediaRouter.getRoutes],
+     * not from these methods. Registering is the scan.
+     */
+    private val discoveryCallback = object : MediaRouter.Callback() {}
+
+    private var discovering = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val stopDiscoveryRunnable = Runnable { stopDiscovery() }
+
+    /**
+     * §13.3 rule 5 — discovery is not free, so it runs only while the watch is asking.
+     *
+     * The watch re-asks about every two seconds while its picker is open, so an idle window a
+     * few times that long keeps the scan alive across a walk and shuts it down shortly after
+     * the picker closes. Nothing else has to notice the picker closing: the requests simply
+     * stop arriving.
+     */
+    private fun startDiscovery() {
+        if (!discovering) {
+            mediaRouter.addCallback(
+                routeSelector,
+                discoveryCallback,
+                // ACTIVE_SCAN, not just REQUEST_DISCOVERY. This is the difference between the
+                // picker working and the picker sitting on "Scanning..." forever: a passive
+                // discovery request publishes routes but leaves per-device application
+                // availability unresolved, so every route fails matchesSelector against a
+                // categoryForCast(...) selector. An active scan resolves it. It is what the
+                // Cast button's own dialog does while it is open, and it is expensive — which
+                // is the entire reason §13.3 rule 5 exists and this is torn down on idle.
+                MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or
+                    MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN,
+            )
+            discovering = true
+        }
+        mainHandler.removeCallbacks(stopDiscoveryRunnable)
+        mainHandler.postDelayed(stopDiscoveryRunnable, DISCOVERY_IDLE_MS)
+    }
+
+    @MainThread
+    private fun stopDiscovery() {
+        mainHandler.removeCallbacks(stopDiscoveryRunnable)
+        if (discovering) {
+            mediaRouter.removeCallback(discoveryCallback)
+            discovering = false
+        }
+    }
+
+    /**
+     * The discovered Cast routes, in a **stable** order.
+     *
+     * Stability is not cosmetic here. The watch walks this list one index per message (§13.1)
+     * and then selects by index, so an order that shifted between two calls would let the user
+     * pick a device they never saw. `MediaRouter.getRoutes()` makes no ordering promise, so it
+     * is sorted by name with the route id as a tiebreaker — the id is unique, which makes the
+     * comparison total and the result reproducible even for two speakers with the same name.
+     *
+     * `isDefaultOrBluetooth` drops the phone's own speaker and any paired headset: they match
+     * no Cast category in practice, but they are what `getRoutes()` returns when nothing else
+     * is around, and offering "Phone" as a Cast target would be a bug users would report.
+     */
+    private fun discoveredRoutes(): List<MediaRouter.RouteInfo> {
+        val selector = routeSelector
+        val all = mediaRouter.routes
+        val matching = all.filter {
+            it.isEnabled && !it.isDefaultOrBluetooth && it.matchesSelector(selector)
+        }
+        // An empty list is the one failure mode the watch cannot explain: it renders
+        // "Scanning..." forever and looks like a broken link. Saying how many routes were
+        // seen and how many survived the filter separates "discovery found nothing" from
+        // "the filter rejected everything", which is exactly the bug this line was added for.
+        if (matching.isEmpty()) {
+            Log.d(
+                TAG,
+                "no cast routes: ${all.size} known, 0 matched; " +
+                    "selector empty=${selector.isEmpty} categories=${selector.controlCategories.size}",
+            )
+        }
+        return matching.sortedWith(compareBy({ it.name }, { it.id }))
+    }
+
+    @MainThread
+    override fun devices(): List<String> {
+        startDiscovery()
+        return discoveredRoutes().map { it.name }
+    }
+
+    /**
+     * §13.3 — start a session on the device at [index].
+     *
+     * The router already checked the index against a count it got from [devices], but the list
+     * is live and can shrink in between, so it is re-resolved here rather than trusted. A miss
+     * is a failure, never a neighbouring device: silently casting to the wrong speaker is far
+     * worse than an error the watch can show.
+     *
+     * Selecting the route is all this does. The `SessionManager` notices and starts the
+     * session, `CastSessionObserver` publishes the STATUS that confirms it, and the watch
+     * renders the new device name only then (§6.3). Nothing carries over from the old session
+     * (§13.3 rule 6).
+     */
+    @MainThread
+    override fun selectDevice(index: Int): Result<Unit> = runCatching {
+        val routes = discoveredRoutes()
+        val route = routes.getOrNull(index)
+            ?: throw IllegalStateException("Device is no longer available")
+        // NOT mediaRouter.selectRoute(). That ends whatever the device is playing and launches
+        // this app's receiver in its place — the watch would stop the music just by being used
+        // as a remote. DeviceLink connects to the device and joins the application already
+        // running on it, launching nothing (protocol.md §13.3 rule 6).
+        val castDevice = CastDevice.getFromBundle(route.extras)
+            ?: throw IllegalStateException("Device details unavailable")
+        DeviceLink.attachContext(context)
+        DeviceLink.connect(castDevice)
+    }
+
     @MainThread
     fun artToken(): Long = runCatching { tokenFor(artworkUrl()) }.getOrDefault(0L)
 
@@ -259,7 +504,12 @@ class CastController(private val context: Context) : CastCommands {
         // reorders them BETWEEN metadata updates for one track would churn the token. Needs a
         // real receiver; see app/README.md open item 12. WebImage.getWidth()/getHeight() exist
         // (javap) if picking by size ever turns out to be necessary — they are often 0.
-        val images = session?.remoteMediaClient?.mediaInfo?.metadata?.images ?: return null
+        val metadata = if (DeviceLink.isConnected) {
+            DeviceLink.mediaInfo?.metadata
+        } else {
+            session?.remoteMediaClient?.mediaInfo?.metadata
+        }
+        val images = metadata?.images ?: return null
         val uri = images.firstOrNull()?.url ?: return null
         if (!"https".equals(uri.scheme, ignoreCase = true)) return null
         return uri.toString().takeIf { it.isNotEmpty() }
@@ -324,6 +574,11 @@ class CastController(private val context: Context) : CastCommands {
     }
 
     private companion object {
+        private const val TAG = "CastController"
+
+        /** How long discovery stays on after the last request from the watch (§13.3 rule 5). */
+        private const val DISCOVERY_IDLE_MS = 8_000L
+
         /** Standard 32-bit FNV-1a parameters. */
         const val FNV_OFFSET_BASIS = 2_166_136_261L
         const val FNV_PRIME = 16_777_619L

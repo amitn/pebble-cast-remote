@@ -27,7 +27,7 @@
 #define DEVICE_NAME_MAX_BYTES 32
 #define ERROR_TEXT_MAX_BYTES 48
 
-/* protocol.md §1 — Keys. 5..9, 19 and 28+ are reserved; a receiver ignores
+/* protocol.md §1 — Keys. 5..9, 19 and 31+ are reserved; a receiver ignores
    every key it does not know. */
 typedef enum {
   KEY_PROTOCOL_VERSION = 0,
@@ -52,7 +52,13 @@ typedef enum {
   KEY_ART_DATA = 24,
   KEY_ART_WIDTH = 25,
   KEY_ART_HEIGHT = 26,
-  KEY_ART_FORMAT = 27
+  KEY_ART_FORMAT = 27,
+  /* protocol.md §13 — device enumeration. KEY_DEVICE_LIST_NAME is deliberately
+     not KEY_DEVICE_NAME: in one STATUS, 17 is the device this session is on and
+     30 is the name of the device at KEY_DEVICE_INDEX (§13.2). */
+  KEY_DEVICE_COUNT = 28,
+  KEY_DEVICE_INDEX = 29,
+  KEY_DEVICE_LIST_NAME = 30
 } ProtocolKey;
 
 /* protocol.md §2 — Message types. */
@@ -71,7 +77,10 @@ typedef enum {
   CMD_VOLUME_DELTA = 3,
   CMD_TOGGLE_MUTE = 4,
   CMD_SEEK_DELTA = 5,
-  CMD_GET_ART = 6
+  CMD_GET_ART = 6,
+  /* protocol.md §13. LIST is idempotent; SELECT changes state. */
+  CMD_LIST_DEVICES = 7,
+  CMD_SELECT_DEVICE = 8
 } ProtocolCommand;
 
 /* protocol.md §4 — Playback states. UNKNOWN is a display state, not an error. */
@@ -340,5 +349,62 @@ ArtChunkResult art_transfer_receive(ArtTransfer *art, const ArtChunk *chunk,
    one: used when main.c cannot build a bitmap out of an otherwise complete
    payload. A NULL art is a no-op. */
 void art_transfer_discard(ArtTransfer *art);
+
+/* ---- protocol.md §13 — device enumeration -------------------------------- */
+
+/* §13.3 rule 1 — the most devices the watch will ever hold. The list is a
+   fixed-size array inside DeviceList, so this is a hard cap, not a hint: the
+   watch app has no allocator and 24 * 32 bytes is already 768 bytes of a
+   123 KB heap. A phone that discovers more reports only the first 24. */
+#define DEVICE_LIST_MAX 24
+
+/* One walk through the phone's device list (§13.1).
+
+   The watch asks for one entry at a time and folds each reply in here. `count`
+   is whatever the last reply said, so it tracks a list that grows or shrinks
+   while the picker is open; `known` says which slots actually hold a name, so
+   a half-walked list renders as names plus placeholders rather than as blanks
+   that look like real devices with empty names. */
+typedef struct {
+  uint8_t count;                                   /* DEVICE_COUNT from the last reply */
+  uint8_t selected;                                /* row the user is on */
+  bool known[DEVICE_LIST_MAX];                     /* slot i holds a name */
+  char names[DEVICE_LIST_MAX][DEVICE_NAME_MAX_BYTES];
+} DeviceList;
+
+/* Empty list, nothing known, selection at the top. A NULL list is a no-op. */
+void device_list_init(DeviceList *list);
+
+/* §13.3 — clamp an index into 0..DEVICE_LIST_MAX-1. The watch clamps what it
+   *sends*; the phone separately refuses an index outside its live count, since
+   only it knows what is still on the network (§13.3 rule 4). */
+uint8_t device_list_clamp_index(int32_t index);
+
+/* Fold one STATUS entry (§13.1) into the list: DEVICE_COUNT, DEVICE_INDEX and
+   DEVICE_LIST_NAME. `name` is copied, truncated on a UTF-8 boundary to fit
+   DEVICE_NAME_MAX_BYTES, and may be NULL for "no name in this message".
+
+   A count smaller than the last one discards every entry past the new end
+   (§13.3 rule 7) so the picker never renders a device that has gone. Returns
+   true when the entry was stored, false when it was out of range and only the
+   count was applied. A NULL list is false. */
+bool device_list_receive(DeviceList *list, uint8_t count, uint8_t index,
+                         const char *name);
+
+/* The next index the watch should ask for, or DEVICE_LIST_NONE when the walk
+   is finished. Scans upward from 0, so a list that grew mid-walk is filled in
+   order and a reply that never arrived is retried on the next pass. */
+#define DEVICE_LIST_NONE 0xFFu
+uint8_t device_list_next_missing(const DeviceList *list);
+
+/* The name at `index`, or NULL when that slot has no name yet. The pointer is
+   into `list` and lives exactly as long as it does. */
+const char *device_list_name(const DeviceList *list, uint8_t index);
+
+/* Move the selection by `delta` rows without wrapping, and return where it
+   landed. Saturates at both ends: the picker's first row is the top of the
+   list, not a wrap target, so holding DOWN cannot silently loop past the end.
+   A NULL or empty list stays at 0. */
+uint8_t device_list_move_selection(DeviceList *list, int32_t delta);
 
 #endif /* PROTOCOL_H */

@@ -559,3 +559,114 @@ ArtChunkResult art_transfer_receive(ArtTransfer *art, const ArtChunk *chunk,
   }
   return ART_CHUNK_ACCEPTED;
 }
+
+/* ---- protocol.md §13 — device enumeration --------------------------------
+ *
+ * All of this is list bookkeeping, which is exactly the kind of thing that
+ * looks obviously right and is not: the count moves under the walk, entries
+ * arrive out of order, and a shrinking list has to drop names it already
+ * holds. Keeping it here — pure, no pebble.h — is what lets the awkward cases
+ * be tests instead of a picker screen that renders a device that is gone.
+ */
+
+void device_list_init(DeviceList *list) {
+  if (list == NULL) {
+    return;
+  }
+  list->count = 0;
+  list->selected = 0;
+  for (size_t i = 0; i < DEVICE_LIST_MAX; i++) {
+    list->known[i] = false;
+    list->names[i][0] = '\0';
+  }
+}
+
+uint8_t device_list_clamp_index(int32_t index) {
+  if (index <= 0) {
+    return 0;
+  }
+  if (index >= (int32_t)DEVICE_LIST_MAX) {
+    return (uint8_t)(DEVICE_LIST_MAX - 1);
+  }
+  return (uint8_t)index;
+}
+
+bool device_list_receive(DeviceList *list, uint8_t count, uint8_t index,
+                         const char *name) {
+  if (list == NULL) {
+    return false;
+  }
+
+  /* §13.3 rule 1 — the phone should already have capped this, but the watch
+     sizes a fixed array from it, so it is clamped here rather than trusted. */
+  uint8_t capped = count > DEVICE_LIST_MAX ? (uint8_t)DEVICE_LIST_MAX : count;
+
+  /* §13.3 rule 7 — a shrinking count is authoritative. Everything at or past
+     the new end is forgotten now, so nothing can render a stale name later. */
+  if (capped < list->count) {
+    for (size_t i = capped; i < DEVICE_LIST_MAX; i++) {
+      list->known[i] = false;
+      list->names[i][0] = '\0';
+    }
+  }
+  list->count = capped;
+
+  /* Keep the selection inside the list it now describes. */
+  if (list->count == 0) {
+    list->selected = 0;
+  } else if (list->selected >= list->count) {
+    list->selected = (uint8_t)(list->count - 1);
+  }
+
+  if (index >= list->count) {
+    return false;
+  }
+  if (name == NULL) {
+    return false;
+  }
+
+  protocol_copy_utf8(list->names[index], DEVICE_NAME_MAX_BYTES, name);
+  list->known[index] = true;
+  return true;
+}
+
+uint8_t device_list_next_missing(const DeviceList *list) {
+  if (list == NULL) {
+    return DEVICE_LIST_NONE;
+  }
+  for (uint8_t i = 0; i < list->count; i++) {
+    if (!list->known[i]) {
+      return i;
+    }
+  }
+  return DEVICE_LIST_NONE;
+}
+
+const char *device_list_name(const DeviceList *list, uint8_t index) {
+  if (list == NULL || index >= list->count || !list->known[index]) {
+    return NULL;
+  }
+  return list->names[index];
+}
+
+uint8_t device_list_move_selection(DeviceList *list, int32_t delta) {
+  if (list == NULL) {
+    return 0;
+  }
+  if (list->count == 0) {
+    list->selected = 0;
+    return 0;
+  }
+
+  /* Saturating, not wrapping. Done in int32_t so a big delta cannot overflow
+     the uint8_t on the way to being clamped. */
+  int32_t target = (int32_t)list->selected + delta;
+  if (target < 0) {
+    target = 0;
+  }
+  if (target > (int32_t)list->count - 1) {
+    target = (int32_t)list->count - 1;
+  }
+  list->selected = (uint8_t)target;
+  return list->selected;
+}

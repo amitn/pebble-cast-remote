@@ -313,6 +313,25 @@ amount of host-side testing substitutes.
 15. Close the watch app and verify periodic publishing stops *and* the foreground service
     goes away — it must not outlive the watch app.
 
+### The device picker (`protocol/protocol.md` §13)
+
+16. Long-press BACK and verify the picker opens, and that a **short** BACK still leaves the
+    app — the long-click subscription must not have eaten the exit.
+17. Verify the list fills in: "Scanning..." first, then the same devices the phone's own Cast
+    dialog offers, and no "Phone"/Bluetooth entries among them.
+18. Verify entries appear one at a time and the walk finishes — a dozen devices should populate
+    in a couple of seconds, not stall half-listed.
+19. Select a device and verify the watch returns to the remote and shows the new device name
+    **only once a STATUS confirms it**, with no media (§13.3 rule 6).
+20. Power off a device while the picker is open and verify it disappears from the list rather
+    than staying selectable, and that the wrist does **not** buzz when the list shrinks
+    (§13.3 rule 8 — this is the case that would otherwise double-pulse for a normal event).
+21. Select a device that has just gone and verify a clean error, not a session on the wrong
+    device.
+22. Close the picker and verify discovery stops: no active scan should outlive the window
+    (§13.3 rule 5). Watch battery drain over a few minutes with the picker left open vs closed.
+23. Two watches paired: confirm a device list requested by one does not go to the other.
+
 ### Device-level cases (`README_ARCH.md` §15)
 
 - No session, session without media, session suspended, and session ended.

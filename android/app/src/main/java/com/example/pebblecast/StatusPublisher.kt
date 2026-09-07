@@ -157,6 +157,11 @@ class StatusPublisher(
                 Protocol.KEY_ART_HEIGHT,
                 Protocol.KEY_ART_FORMAT -> PebbleDictionaryItem.UInt8(asUInt8(key, value))
 
+                // §13: the list is capped at DEVICE_LIST_MAX (24), so neither the count nor
+                // the index can reach 256 and both are uint8 like the row above.
+                Protocol.KEY_DEVICE_COUNT,
+                Protocol.KEY_DEVICE_INDEX -> PebbleDictionaryItem.UInt8(asUInt8(key, value))
+
                 Protocol.KEY_REQUEST_ID,
                 Protocol.KEY_POSITION_SECONDS,
                 Protocol.KEY_DURATION_SECONDS,
@@ -166,6 +171,9 @@ class StatusPublisher(
 
                 Protocol.KEY_TITLE,
                 Protocol.KEY_DEVICE_NAME,
+                // §13.2: a *listed* device name, not the current one. Same budget, same
+                // wire type, different meaning — see KEY_DEVICE_LIST_NAME.
+                Protocol.KEY_DEVICE_LIST_NAME,
                 Protocol.KEY_ERROR_TEXT -> PebbleDictionaryItem.Text(asText(key, value))
 
                 // The only binary key in the protocol (§1 key 24). `PebbleDictionaryItem.Bytes`
@@ -174,6 +182,13 @@ class StatusPublisher(
                 Protocol.KEY_ART_DATA -> PebbleDictionaryItem.Bytes(asBytes(key, value))
 
                 // KEY_ARGUMENT is watch -> phone only and never appears in a reply.
+                //
+                // NOTE: this table has to grow with protocol.md §1. A key the router emits but
+                // this `when` does not name is dropped here with only a warning in the log, so
+                // the far side sees a message that is well formed and missing the very field
+                // the feature needs. That is exactly how §13 first failed on hardware: the
+                // watch sat on "Scanning..." while this logged "Dropping unknown outbound key
+                // 28" forty times.
                 else -> {
                     Log.w(TAG, "Dropping unknown outbound key $key")
                     continue

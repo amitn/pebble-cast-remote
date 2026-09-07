@@ -78,6 +78,33 @@ object StatusCodec {
      * device name, title and volume the watch is showing. [CommandRouter.handle] does that
      * merge and so always returns every phone → watch key (§6.4).
      */
+    /**
+     * The §13.1 device-list keys, to be merged over an [encode] snapshot.
+     *
+     * Kept separate from [encode] because a STATUS carries these only when the watch asked for
+     * an entry: every other reply would otherwise claim a device count it was never asked about,
+     * and the watch would have no way to tell a real count of 0 from "not answering that".
+     *
+     * [count] is the live number of discovered devices, capped at [Protocol.DEVICE_LIST_MAX].
+     * The name is truncated on a UTF-8 boundary to the same budget as `DEVICE_NAME` (§1).
+     */
+    fun encodeDeviceEntry(index: Int, name: String, count: Int): Map<Int, Any> = mapOf(
+        Protocol.KEY_DEVICE_COUNT to count.coerceIn(0, Protocol.DEVICE_LIST_MAX),
+        Protocol.KEY_DEVICE_INDEX to index.coerceIn(0, Protocol.DEVICE_LIST_MAX - 1),
+        Protocol.KEY_DEVICE_LIST_NAME to
+            truncateUtf8(name, Protocol.DEVICE_NAME_MAX_BYTES - 1),
+    )
+
+    /**
+     * Just the count (§13.3 rule 7), for the reply to an index that is no longer in range.
+     *
+     * This is what tells the watch its list shrank: without it a failed entry request would look
+     * like a transient error and the watch would keep rendering devices that are gone.
+     */
+    fun encodeDeviceCount(count: Int): Map<Int, Any> = mapOf(
+        Protocol.KEY_DEVICE_COUNT to count.coerceIn(0, Protocol.DEVICE_LIST_MAX),
+    )
+
     fun encodeError(errorCode: Int, errorText: String, requestId: Long): Map<Int, Any> = mapOf(
         Protocol.KEY_PROTOCOL_VERSION to Protocol.VERSION,
         Protocol.KEY_MESSAGE_TYPE to Protocol.MSG_ERROR,

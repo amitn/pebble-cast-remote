@@ -27,6 +27,28 @@ interface CastCommands {
     fun seek(deltaSeconds: Int): Result<Unit>
 
     fun snapshot(): CastSnapshot
+
+    /**
+     * Cast devices discovered right now, in a stable order (§13).
+     *
+     * May be empty while discovery warms up and may grow or shrink between two calls — the
+     * implementation runs an active scan only while the watch is asking (§13.3 rule 5), so this
+     * is a live view, not a cached list. The router sends the size with every entry so the watch
+     * can notice it moving.
+     */
+    fun devices(): List<String>
+
+    /**
+     * Starts a session on `devices()[index]` (§13.3).
+     *
+     * The index is validated against the live list by the router before this is called, but the
+     * list can still shrink in between; an implementation that finds the index gone reports
+     * [Result.failure] rather than selecting the wrong device.
+     *
+     * Selecting does not move what is playing (§13.3 rule 6): the old session ends and a new,
+     * empty one starts.
+     */
+    fun selectDevice(index: Int): Result<Unit>
 }
 
 /**
@@ -126,6 +148,14 @@ class CommandRouter(
             return artReply(message)
         }
 
+        // §13.3 rule 2 — LIST_DEVICES changes nothing and is exempt from duplicate suppression
+        // for the same reason as GET_ART: the watch walks the list one index at a time and a
+        // retried entry has to be answered, not swallowed. Like GET_ART it never reaches
+        // markApplied.
+        if (message.command == Protocol.CMD_LIST_DEVICES) {
+            return deviceListReply(message)
+        }
+
         // §11.4 / §6.2 — a retried state-changing command is answered with the current state and
         // nothing else happens. The volume must not move twice.
         if (!deduplicator.shouldApply(message.requestId)) {
@@ -149,6 +179,26 @@ class CommandRouter(
 
             Protocol.CMD_SEEK_DELTA ->
                 attempt { commands.seek(Clamp.seekDelta(message.argument)) }
+
+            // §13.3 rule 3 — state-changing, so it is deduplicated like every other verb here:
+            // a retried select must not tear the session down and rebuild it a second time.
+            // Range is checked against the live list rather than clamped, because an index that
+            // has gone out of range means the device is gone, and silently selecting a
+            // neighbouring device would be worse than saying so (§13.3 rule 4).
+            Protocol.CMD_SELECT_DEVICE -> {
+                val count = liveDeviceCount()
+                if (message.argument < 0 || message.argument >= count) {
+                    deduplicator.markApplied(message.requestId)
+                    return RouterReply(
+                        errorReply(
+                            Protocol.ERROR_COMMAND_FAILED,
+                            TEXT_NO_SUCH_DEVICE,
+                            message.requestId,
+                        ).fields + StatusCodec.encodeDeviceCount(count)
+                    )
+                }
+                attempt { commands.selectDevice(message.argument) }
+            }
 
             else ->
                 return errorReply(Protocol.ERROR_UNSUPPORTED, TEXT_UNSUPPORTED, message.requestId)
@@ -194,6 +244,43 @@ class CommandRouter(
         )
     }
 
+    /**
+     * §13.1 — one entry of the device list, carried on an ordinary STATUS (§13.2).
+     *
+     * The count travels on both paths. On the success path it lets the watch size its list; on
+     * the failure path it is the only way the watch learns the list shrank under it, which is
+     * exactly what happens when a device drops off the network between the watch reading a count
+     * and walking to that index (§13.3 rule 7).
+     */
+    private fun deviceListReply(message: CommandMessage): RouterReply {
+        val devices = runCatching { commands.devices() }.getOrDefault(emptyList())
+        val count = devices.size.coerceAtMost(Protocol.DEVICE_LIST_MAX)
+
+        if (message.argument < 0 || message.argument >= count) {
+            return RouterReply(
+                errorReply(
+                    Protocol.ERROR_COMMAND_FAILED,
+                    TEXT_NO_SUCH_DEVICE,
+                    message.requestId,
+                ).fields + StatusCodec.encodeDeviceCount(count)
+            )
+        }
+
+        return RouterReply(
+            StatusCodec.encode(bestEffortSnapshot(), message.requestId) +
+                StatusCodec.encodeDeviceEntry(
+                    index = message.argument,
+                    name = devices[message.argument],
+                    count = count,
+                )
+        )
+    }
+
+    /** The live device count, capped, and 0 if the Cast SDK threw reaching for it. */
+    private fun liveDeviceCount(): Int =
+        runCatching { commands.devices().size }.getOrDefault(0)
+            .coerceAtMost(Protocol.DEVICE_LIST_MAX)
+
     /** A complete STATUS for the current state (§6.4). */
     private fun statusReply(requestId: Long): RouterReply =
         RouterReply(StatusCodec.encode(bestEffortSnapshot(), requestId))
@@ -225,6 +312,7 @@ class CommandRouter(
         const val TEXT_UNSUPPORTED = "Unsupported command"
         const val TEXT_COMMAND_FAILED = "Command failed"
         const val TEXT_ART_FORMAT = "Unsupported art format"
+        const val TEXT_NO_SUCH_DEVICE = "No such device"
 
         val UNREADABLE_SNAPSHOT = CastSnapshot(
             connected = false,

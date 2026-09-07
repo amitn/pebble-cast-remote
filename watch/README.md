@@ -20,8 +20,30 @@ confirms back (`protocol/protocol.md` §6.3).
 | long UP (500 ms) | `CMD_SEEK_DELTA` +30 s |
 | long DOWN (500 ms) | `CMD_SEEK_DELTA` -30 s |
 | long SELECT (700 ms) | `CMD_TOGGLE_MUTE` |
+| long BACK (500 ms) | opens the device picker (§13) |
 
 Opening the app sends `CMD_GET_STATUS`.
+
+### The device picker is a second window, not another chord
+
+Long BACK opens a `MenuLayer` listing the Cast devices the phone can see; UP/DOWN
+scroll it, SELECT switches to that device, BACK returns to the remote.
+
+It had to be a window of its own. The table above spends all six UP/DOWN/SELECT
+gestures, and BACK's single click is how the user leaves the app — stealing it
+strands them. A long hold on BACK is the one gesture left, and pushing a window
+buys back *every* button: inside the picker the MenuLayer owns UP/DOWN/SELECT and
+BACK pops, with no chord to learn and nothing taken from the remote screen.
+
+The list is walked one entry per message (`protocol.md` §13.1 — the phone cannot
+discover the watch's inbox size, so it must assume a 512-byte floor, and a dozen
+32-byte names is not a safe fit under that). Entries arrive out of order and the
+count moves while the picker is open, so the bookkeeping is `DeviceList` in
+`protocol.c` — pure, and tested for the awkward cases: a list that shrinks mid-walk
+discards the names past its new end rather than offering a device that has gone.
+
+Selecting a device does **not** move what is playing (§13.3 rule 6): the old
+session ends and an empty one starts on the chosen device.
 
 ### The seek trade-off: UP/DOWN no longer auto-repeat
 

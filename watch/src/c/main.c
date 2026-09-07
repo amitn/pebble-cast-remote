@@ -147,8 +147,63 @@ static const char k_placeholder_title[] = "No media";
 
 /* ------------------------------------------------------- position + timer */
 
+/* §13 — the device picker. A window of its own, created on first use, because
+   the remote screen has no gestures left: all six UP/DOWN/SELECT slots are
+   spent (see the trade-off note above click_config_provider). Inside this
+   window a MenuLayer owns UP/DOWN/SELECT and BACK returns, which is the whole
+   reason a second window is cheaper than another chord on the first. */
+static DeviceList s_devices;
+static Window *s_picker_window;
+static MenuLayer *s_picker_menu;
+static bool s_picker_open;
+static AppTimer *s_picker_timer;
+
+/* How often an open picker re-asks. Discovery warms up after the picker opens
+   (§13.3 rule 5), so "no devices" is usually "not yet"; this is also what
+   keeps a list that grows or shrinks in view, and what stops the phone
+   scanning once the window closes and the timer is cancelled. */
+#define PICKER_POLL_MS 2000
+
+/* Does this platform actually have a touchscreen?
+ *
+ * There is no PBL_TOUCH capability define. What the SDK does instead is stub
+ * the whole touch API as function-like macros on the watches without one:
+ *
+ *     #define touch_service_subscribe(...) (0)
+ *
+ * so testing for the macro is the question. It also has to be asked, rather
+ * than ignored: with the calls preprocessed away the handler below becomes
+ * unreferenced and the build warns.
+ *
+ * emery, flint and gabbro have the real API; aplite, basalt, chalk and
+ * diorite are stubs.
+ */
+#ifdef touch_service_subscribe
+#define CAST_REMOTE_HAS_TOUCH 0
+#else
+#define CAST_REMOTE_HAS_TOUCH 1
+#endif
+
+#if CAST_REMOTE_HAS_TOUCH
+/* A tap on the remote screen's device row opens the picker, for the watches
+   that have a touchscreen. Long BACK does the same thing and is the only way
+   in on the ones that do not, so neither is load-bearing on its own. */
+static int16_t s_touch_down_x;
+static int16_t s_touch_down_y;
+static bool s_touch_down_valid;
+
+/* How far a finger may travel and still count as a tap rather than a swipe.
+   Generous, because the target is a text row on a small screen and a missed
+   tap is a worse outcome than an over-eager one — the picker costs one BACK
+   press to leave. */
+#define TOUCH_TAP_SLOP 12
+#endif /* CAST_REMOTE_HAS_TOUCH */
+
 static void render(void);
 static void send_get_art(void);
+static void send_command(uint8_t command, int32_t argument);
+static void picker_schedule_poll(void);
+static void picker_open(void);
 static void apply_layout(bool with_art);
 
 /* ---------------------------------------------------------------- art memory */
@@ -595,6 +650,12 @@ static void send_command(uint8_t command, int32_t argument) {
     argument = protocol_clamp_volume_delta(argument);
   } else if (command == (uint8_t)CMD_SEEK_DELTA) {
     argument = protocol_clamp_seek_delta(argument);
+  } else if (command == (uint8_t)CMD_LIST_DEVICES ||
+             command == (uint8_t)CMD_SELECT_DEVICE) {
+    /* §13 — a device index. Clamped to what this watch's fixed-size list can
+       hold; the phone separately refuses an index outside its *live* count,
+       because only it knows what is still on the network (§13.3 rule 4). */
+    argument = (int32_t)device_list_clamp_index(argument);
   } else {
     argument = 0;
   }
@@ -657,6 +718,204 @@ static void send_get_art(void) {
   }
 }
 
+/* ------------------------------------------------------------------- touch */
+#if CAST_REMOTE_HAS_TOUCH
+
+/* The tap target for "change device": the device-name row, grown vertically so
+   a finger aimed at a one-line text layer does not have to be precise. */
+static bool touch_hits_device_row(int16_t x, int16_t y) {
+  if (s_device_layer == NULL) {
+    return false;
+  }
+  GRect frame = layer_get_frame(text_layer_get_layer(s_device_layer));
+  frame.origin.y -= 6;
+  frame.size.h += 12;
+  const GPoint point = GPoint(x, y);
+  return grect_contains_point(&frame, &point);
+}
+
+/* Raw touch on the remote screen. The picker's own window is left alone: its
+   MenuLayer is driven by the system's touch-navigation bridge, which this app
+   opts into in init() (third-party apps are opt-out by default). */
+static void main_touch_handler(const TouchEvent *event, void *context) {
+  (void)context;
+  if (event == NULL || s_picker_open) {
+    return;
+  }
+  /* Contact that arrived while the interaction session was inactive — the
+     firmware has already decided it must not drive navigation. */
+  if (event->non_navigational) {
+    return;
+  }
+
+  switch (event->type) {
+    case TouchEvent_Touchdown:
+      s_touch_down_x = event->x;
+      s_touch_down_y = event->y;
+      s_touch_down_valid = touch_hits_device_row(event->x, event->y);
+      break;
+
+    case TouchEvent_Liftoff: {
+      if (!s_touch_down_valid) {
+        return;
+      }
+      s_touch_down_valid = false;
+      /* A swipe is not a tap: require the finger to land near where it fell,
+         and to lift inside the target it started in. */
+      const int16_t dx = (int16_t)(event->x - s_touch_down_x);
+      const int16_t dy = (int16_t)(event->y - s_touch_down_y);
+      if (dx > TOUCH_TAP_SLOP || dx < -TOUCH_TAP_SLOP ||
+          dy > TOUCH_TAP_SLOP || dy < -TOUCH_TAP_SLOP) {
+        return;
+      }
+      if (!touch_hits_device_row(event->x, event->y)) {
+        return;
+      }
+      picker_open();
+      break;
+    }
+
+    case TouchEvent_PositionUpdate:
+    default:
+      break;
+  }
+}
+#endif /* CAST_REMOTE_HAS_TOUCH */
+
+/* ----------------------------------------------------------- device picker */
+
+static uint16_t picker_num_rows(struct MenuLayer *menu, uint16_t section,
+                                void *data) {
+  (void)menu;
+  (void)section;
+  (void)data;
+  /* One placeholder row while the phone is still scanning, so an open picker
+     is never a blank rectangle with nothing to explain it. */
+  return s_devices.count == 0 ? 1 : s_devices.count;
+}
+
+static void picker_draw_row(GContext *ctx, const Layer *cell_layer,
+                            MenuIndex *cell_index, void *data) {
+  (void)data;
+  if (s_devices.count == 0) {
+    menu_cell_basic_draw(ctx, cell_layer, "Scanning...", NULL, NULL);
+    return;
+  }
+  const char *name = device_list_name(&s_devices, (uint8_t)cell_index->row);
+  /* A row whose name has not arrived yet draws as a placeholder rather than
+     blank: an empty cell reads as a device that has no name. */
+  menu_cell_basic_draw(ctx, cell_layer, name != NULL ? name : "...", NULL,
+                       NULL);
+}
+
+static void picker_select_click(struct MenuLayer *menu, MenuIndex *cell_index,
+                                void *data) {
+  (void)menu;
+  (void)data;
+  if (s_devices.count == 0) {
+    return;
+  }
+  const uint8_t row = (uint8_t)cell_index->row;
+  /* Selecting a row whose name has not arrived would be choosing blind: the
+     index is real but nothing on screen says which device it is. */
+  if (device_list_name(&s_devices, row) == NULL) {
+    return;
+  }
+  send_command((uint8_t)CMD_SELECT_DEVICE, (int32_t)row);
+  /* Straight back to the remote. Nothing is rendered optimistically: the new
+     device name appears when a STATUS confirms it, like every other command
+     (§6.3), and §13.3 rule 6 means the new session is empty until something
+     is loaded on it. */
+  window_stack_pop(true);
+}
+
+static void picker_poll(void *data) {
+  (void)data;
+  s_picker_timer = NULL;
+  if (!s_picker_open) {
+    return;
+  }
+  const uint8_t next = device_list_next_missing(&s_devices);
+  /* A finished walk re-asks from the top rather than going quiet: the request
+     is what keeps the phone's scan alive (§13.3 rule 5), and it is how a
+     device that appeared after the walk finished gets into the list. */
+  send_command((uint8_t)CMD_LIST_DEVICES,
+               next == DEVICE_LIST_NONE ? 0 : (int32_t)next);
+  picker_schedule_poll();
+}
+
+static void picker_schedule_poll(void) {
+  if (!s_picker_open || s_picker_timer != NULL) {
+    return;
+  }
+  s_picker_timer = app_timer_register(PICKER_POLL_MS, picker_poll, NULL);
+}
+
+static void picker_cancel_poll(void) {
+  if (s_picker_timer != NULL) {
+    app_timer_cancel(s_picker_timer);
+    s_picker_timer = NULL;
+  }
+}
+
+static void picker_window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_picker_menu = menu_layer_create(layer_get_bounds(root));
+  if (s_picker_menu == NULL) {
+    return;
+  }
+  menu_layer_set_callbacks(s_picker_menu, NULL,
+                           (MenuLayerCallbacks){
+                               .get_num_rows = picker_num_rows,
+                               .draw_row = picker_draw_row,
+                               .select_click = picker_select_click,
+                           });
+  menu_layer_set_normal_colors(s_picker_menu, GColorBlack, GColorWhite);
+  menu_layer_set_highlight_colors(s_picker_menu, GColorWhite, GColorBlack);
+  /* The MenuLayer takes UP/DOWN/SELECT for this window only; BACK keeps its
+     default and pops back to the remote. */
+  menu_layer_set_click_config_onto_window(s_picker_menu, window);
+  layer_add_child(root, menu_layer_get_layer(s_picker_menu));
+}
+
+static void picker_window_unload(Window *window) {
+  (void)window;
+  s_picker_open = false;
+  /* Cancelling the poll is what stops the phone scanning (§13.3 rule 5): no
+     requests, no active discovery, no battery spent on a closed picker. */
+  picker_cancel_poll();
+  if (s_picker_menu != NULL) {
+    menu_layer_destroy(s_picker_menu);
+    s_picker_menu = NULL;
+  }
+  /* The Window itself outlives this and is destroyed in deinit(): freeing it
+     from inside its own unload handler would pull the stack out from under
+     the pop that called us. */
+}
+
+static void picker_open(void) {
+  if (s_picker_window == NULL) {
+    s_picker_window = window_create();
+    if (s_picker_window == NULL) {
+      return;
+    }
+    window_set_background_color(s_picker_window, GColorBlack);
+    window_set_window_handlers(s_picker_window,
+                               (WindowHandlers){
+                                   .load = picker_window_load,
+                                   .unload = picker_window_unload,
+                               });
+  }
+  /* Start from nothing every time. A list cached from the last time the
+     picker was open would show devices that may since have gone. */
+  device_list_init(&s_devices);
+  s_picker_open = true;
+  window_stack_push(s_picker_window, true);
+  /* Kick the walk off at the top; the reply carries the count (§13.1). */
+  send_command((uint8_t)CMD_LIST_DEVICES, 0);
+  picker_schedule_poll();
+}
+
 /* ------------------------------------------------------------------- input */
 
 static void up_click(ClickRecognizerRef recognizer, void *context) {
@@ -693,6 +952,12 @@ static void down_long_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
   send_command((uint8_t)CMD_SEEK_DELTA, -PROTOCOL_SEEK_STEP);
+}
+
+static void back_long_click(ClickRecognizerRef recognizer, void *context) {
+  (void)recognizer;
+  (void)context;
+  picker_open();
 }
 
 /*
@@ -736,6 +1001,10 @@ static void click_config_provider(void *context) {
   window_long_click_subscribe(BUTTON_ID_DOWN, 500, down_long_click, NULL);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
   window_long_click_subscribe(BUTTON_ID_SELECT, 700, select_long_click, NULL);
+  /* §13 — BACK is the one gesture the remote screen had left. Its single
+     click keeps the default (leave the app), which is the behaviour users
+     expect and the reason the picker hangs off the long hold instead. */
+  window_long_click_subscribe(BUTTON_ID_BACK, 500, back_long_click, NULL);
 }
 
 /* ----------------------------------------------------------------- haptics */
@@ -936,6 +1205,46 @@ static void handle_art_chunk(DictionaryIterator *iter) {
   }
 }
 
+/* §13.1 — fold one device-list entry into s_devices and keep the walk moving.
+ *
+ * The count is applied even when the entry is not, because a count that came
+ * back smaller is exactly how the watch learns the list shrank under it
+ * (§13.3 rule 7) and must stop offering a device that has gone.
+ */
+static void handle_device_entry(DictionaryIterator *iter,
+                                const Tuple *count_tuple) {
+  uint32_t count = 0;
+  if (!read_uint(count_tuple, &count)) {
+    return;
+  }
+
+  uint32_t index = 0;
+  const bool have_index =
+      read_uint(dict_find(iter, (uint32_t)KEY_DEVICE_INDEX), &index);
+  const Tuple *name_tuple = dict_find(iter, (uint32_t)KEY_DEVICE_LIST_NAME);
+
+  /* An absent or absurd index is passed through as out-of-range on purpose:
+     device_list_receive() then applies the count and stores nothing, which is
+     what a reply that carries only a count means. */
+  device_list_receive(&s_devices, count > 0xFFu ? 0xFFu : (uint8_t)count,
+                      (have_index && index <= 0xFFu) ? (uint8_t)index : 0xFFu,
+                      name_tuple != NULL ? read_cstring(name_tuple) : NULL);
+
+  if (!s_picker_open) {
+    return;
+  }
+  if (s_picker_menu != NULL) {
+    menu_layer_reload_data(s_picker_menu);
+  }
+  /* Walk on immediately rather than waiting for the poll: one round trip per
+     entry is already the cost of §13.1, and adding a 2 s wait per device on
+     top of it would make a dozen devices take half a minute to appear. */
+  const uint8_t next = device_list_next_missing(&s_devices);
+  if (next != DEVICE_LIST_NONE) {
+    send_command((uint8_t)CMD_LIST_DEVICES, (int32_t)next);
+  }
+}
+
 static void inbox_received(DictionaryIterator *iter, void *context) {
   (void)context;
   s_link_failed = false;
@@ -988,6 +1297,23 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     /* ACK, an echoed COMMAND, or a type from a future revision: ignore it
        rather than guess (§3). */
     return;
+  }
+
+  /* §13.1 — a device-list reply, which rides on an ordinary STATUS (§13.2).
+     Handled before the status is folded in so the picker keeps walking even
+     while the remote screen is updating underneath it.
+
+     §13.3 rule 8: when the reply is an ERROR it is consumed here and goes no
+     further. Walking off the end of a list that shrank is how a walk normally
+     ends, and letting it through would reach vibrate_for_change() and buzz
+     the wrist with the double pulse reserved for real failures — the same
+     trap §12.3 already closes for a failed art transfer. */
+  const Tuple *device_count_tuple = dict_find(iter, (uint32_t)KEY_DEVICE_COUNT);
+  if (device_count_tuple != NULL) {
+    handle_device_entry(iter, device_count_tuple);
+    if (message_type == (uint32_t)MSG_ERROR) {
+      return;
+    }
   }
 
   /* §6.4: a STATUS is a complete snapshot, so start from a clean state and
@@ -1126,6 +1452,11 @@ static void outbox_sent(DictionaryIterator *iter, void *context) {
 static void init(void) {
   cast_state_init(&s_cast_state);
   art_transfer_init(&s_art);
+  device_list_init(&s_devices);
+  s_picker_window = NULL;
+  s_picker_menu = NULL;
+  s_picker_open = false;
+  s_picker_timer = NULL;
   s_art_buffer = NULL;
   s_art_buffer_size = 0;
   s_art_bitmap = NULL;
@@ -1158,6 +1489,23 @@ static void init(void) {
   const uint32_t inbox = inbox_max < ART_INBOX_BYTES ? inbox_max : ART_INBOX_BYTES;
   app_message_open(inbox, 128);
 
+  /* Opt into the system touch-navigation bridge so the picker's MenuLayer can
+     be swiped and tapped. Third-party apps get no touch navigation at all
+     without this, even when the user has enabled it system-wide. Harmless on
+     a watch with no touchscreen. */
+#if CAST_REMOTE_HAS_TOUCH
+  app_touch_navigation_enable(true);
+  touch_service_subscribe(main_touch_handler, NULL);
+  s_touch_down_valid = false;
+  /* Logged because "is there a touchscreen?" is otherwise unanswerable from
+     here, and it decides whether tapping the device row is a real way in or
+     whether long BACK is the only one. */
+  APP_LOG(APP_LOG_LEVEL_INFO, "touch input %s",
+          touch_service_is_enabled() ? "enabled" : "unavailable");
+#else
+  APP_LOG(APP_LOG_LEVEL_INFO, "no touchscreen on this platform");
+#endif
+
   window_stack_push(s_window, true);
 
   /* README_ARCH.md §4 step 5: opening the watch app asks for a snapshot. */
@@ -1166,12 +1514,22 @@ static void init(void) {
 
 static void deinit(void) {
   cancel_tick();
+  picker_cancel_poll();
+#if CAST_REMOTE_HAS_TOUCH
+  touch_service_unsubscribe();
+#endif
   app_message_deregister_callbacks();
   /* The wire buffer and the GBitmap are the only heap this app owns. Freed
      here as well as on every abort and token change, so a quit mid-transfer
      leaves nothing behind. */
   free_art();
   destroy_layers(); /* idempotent: window_unload already ran on pop */
+  /* The picker Window is created on first use and deliberately not freed in
+     its own unload handler; this is the only place that owns it. */
+  if (s_picker_window != NULL) {
+    window_destroy(s_picker_window);
+    s_picker_window = NULL;
+  }
   if (s_window != NULL) {
     window_destroy(s_window);
     s_window = NULL;

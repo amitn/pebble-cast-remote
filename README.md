@@ -9,14 +9,23 @@ UP            volume +5        ┌──────────┐  BT   ┌─
 SELECT        play / pause     │  watch   │──────▶│  Android  │───────▶│ Chromecast │
 DOWN          volume -5        │   (C)    │◀──────│ companion │◀───────│            │
 long SELECT   mute             └──────────┘status └───────────┘        └────────────┘
+long BACK     pick a device
 ```
 
 **The phone is the source of truth.** The watch never talks to the Chromecast directly and
 never assumes a button press worked — it renders only what a status message confirmed.
 
-The Cast SDK is not a universal remote for sessions owned by Netflix or YouTube. This
-controls a session the companion itself owns, using the Default Media Receiver. See
-[`README_ARCH.md`](README_ARCH.md) for why, and for the full design.
+Picking a device from the watch **joins whatever is already playing on it** rather than
+taking it over: the companion connects and joins the running receiver application, launching
+nothing and stopping nothing. Volume works on any Cast device, because volume is a
+receiver-level operation; play/pause works on any receiver that speaks the standard Cast
+media namespace, and a receiver with a proprietary protocol (Spotify Connect, YouTube's
+lounge protocol) shows as connected-but-not-controllable rather than as an error.
+
+That needs the older base Cast API — `Cast.CastApi.joinApplication()` — because the Cast
+Application Framework can only drive a session the app owns. See
+[`README_ARCH.md`](README_ARCH.md) for the full design and
+[`protocol/protocol.md`](protocol/protocol.md) §13 for the contract.
 
 ## Layout
 
@@ -50,8 +59,8 @@ scripts/test-all               # every suite whose toolchain is present; skips t
 | Suite | Needs | Status |
 |---|---|---|
 | `watch-build` | Pebble SDK | **PASS** — all 7 platforms |
-| `watch-c-tests` | a C compiler | **PASS** — 59 tests, 689 checks |
-| `protocol-jvm` | JDK 17 | **PASS** — 193 tests |
+| `watch-c-tests` | a C compiler | **PASS** — 73 tests, 745 checks |
+| `protocol-jvm` | JDK 17 | **PASS** — 211 tests |
 | `emulator` | Pebble SDK | **PASS** — boots firmware, installs, drives buttons |
 | `android-apk` | JDK 17 + Android SDK | **x86_64 only** — see below |
 
@@ -60,7 +69,7 @@ Individually:
 ```bash
 cd watch && pebble build                  # -> build/watch.pbw, one binary per platform
 scripts/test-watch                        # C protocol tests
-cd android/protocol && ./gradlew test     # 193 JVM tests
+cd android/protocol && ./gradlew test     # 211 JVM tests
 scripts/emulator-smoke basalt             # boot firmware, install, press buttons
 cd android && ./gradlew :app:assembleDebug
 ```
@@ -85,13 +94,24 @@ are in [`docs/pebble-on-arm64.md`](docs/pebble-on-arm64.md).
 
 ## Status
 
-The watch app runs on real Pebble firmware in the emulator on all seven platforms, and
-responds to button input. **Nothing has run on real hardware, and no byte has crossed
-Bluetooth or reached a Chromecast.** The unit suites cover protocol encoding, decoding,
-clamping, UTF-8 truncation, deduplication, command routing and album-art encoding; the
-emulator covers boot, layout and input. None of them covers Bluetooth, Cast discovery,
-session ownership or reconnection — see [`TESTING.md`](TESTING.md) §4 for the on-device plan
-and `android/app/README.md` for the third-party API assumptions still open.
+**This has run end to end on real hardware**: a Pebble Time 2 talking over Bluetooth to the
+companion on a Pixel 10 Pro (Android 17, API 37), driving real Cast devices. Confirmed on
+device: volume from the watch, the device picker listing the same devices the phone's Cast
+dialog shows, and joining a device that is already playing **without interrupting it**.
+
+Answered on hardware, having previously been open questions:
+
+- Cast discovery works at `targetSdk = 35` on Android 17 with no `ACCESS_LOCAL_NETWORK`.
+- `StatusPushService` starts from the background when the watch app opens, and holds a
+  `connectedDevice` foreground service without a `SecurityException`.
+- The exported `PebbleListenerService` really is bound by the Pebble/Core app.
+- Three defects only hardware could find: the Cast SDK's own media notification crashed the
+  app on every media load; `StatusPublisher` silently dropped the §13 keys; and passive
+  discovery never resolves the receiver-availability that route matching depends on.
+
+Still unverified on hardware: album art transfer, seek, mute, reconnection in different
+orders, two paired watches, and battery over a long session. See [`TESTING.md`](TESTING.md) §4
+for the full on-device plan and `android/app/README.md` for the API assumptions still open.
 
 ## Documents
 
