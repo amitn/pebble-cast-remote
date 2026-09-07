@@ -1845,6 +1845,192 @@ static void test_art_every_state_renders_without_artwork(void) {
 
 /* -------------------------------------------------------------------- main */
 
+
+/* ---- protocol.md §13 — device enumeration -------------------------------- */
+
+static void test_device_list_starts_empty(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  TEST_EQ(list.count, 0);
+  TEST_EQ(list.selected, 0);
+  /* Nothing known means the picker draws placeholders, not empty names. */
+  TEST_TRUE(device_list_name(&list, 0) == NULL);
+  TEST_EQ(device_list_next_missing(&list), DEVICE_LIST_NONE);
+}
+
+static void test_device_list_clamps_index(void) {
+  TEST_EQ(device_list_clamp_index(0), 0);
+  TEST_EQ(device_list_clamp_index(5), 5);
+  TEST_EQ(device_list_clamp_index(-1), 0);
+  TEST_EQ(device_list_clamp_index(-99999), 0);
+  TEST_EQ(device_list_clamp_index(DEVICE_LIST_MAX), DEVICE_LIST_MAX - 1);
+  TEST_EQ(device_list_clamp_index(99999), DEVICE_LIST_MAX - 1);
+}
+
+static void test_device_list_records_an_entry(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  TEST_TRUE(device_list_receive(&list, 3, 1, "Living Room TV"));
+  TEST_EQ(list.count, 3);
+  TEST_STR_EQ(device_list_name(&list, 1), "Living Room TV");
+  /* The other two slots are still unknown, not empty strings. */
+  TEST_TRUE(device_list_name(&list, 0) == NULL);
+  TEST_TRUE(device_list_name(&list, 2) == NULL);
+}
+
+static void test_device_list_finds_the_next_gap(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  device_list_receive(&list, 3, 0, "Kitchen Speakers");
+  TEST_EQ(device_list_next_missing(&list), 1);
+
+  device_list_receive(&list, 3, 1, "Living Room TV");
+  TEST_EQ(device_list_next_missing(&list), 2);
+
+  device_list_receive(&list, 3, 2, "Bedroom Group");
+  /* Walk finished. */
+  TEST_EQ(device_list_next_missing(&list), DEVICE_LIST_NONE);
+}
+
+static void test_device_list_out_of_order_entries(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  /* Replies can arrive in any order; the walk must still close every gap. */
+  device_list_receive(&list, 3, 2, "Bedroom Group");
+  TEST_EQ(device_list_next_missing(&list), 0);
+  device_list_receive(&list, 3, 0, "Kitchen Speakers");
+  TEST_EQ(device_list_next_missing(&list), 1);
+  device_list_receive(&list, 3, 1, "Living Room TV");
+  TEST_EQ(device_list_next_missing(&list), DEVICE_LIST_NONE);
+  TEST_STR_EQ(device_list_name(&list, 2), "Bedroom Group");
+}
+
+static void test_device_list_growing_count_reopens_the_walk(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  device_list_receive(&list, 1, 0, "Kitchen Speakers");
+  TEST_EQ(device_list_next_missing(&list), DEVICE_LIST_NONE);
+
+  /* A device appeared while the picker was open. */
+  device_list_receive(&list, 2, 1, "Living Room TV");
+  TEST_EQ(list.count, 2);
+  TEST_STR_EQ(device_list_name(&list, 0), "Kitchen Speakers");
+  TEST_STR_EQ(device_list_name(&list, 1), "Living Room TV");
+}
+
+static void test_device_list_shrinking_count_discards_stale_entries(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  device_list_receive(&list, 3, 0, "Kitchen Speakers");
+  device_list_receive(&list, 3, 1, "Living Room TV");
+  device_list_receive(&list, 3, 2, "Bedroom Group");
+
+  /* §13.3 rule 7 — two devices dropped off the network. Their names must go
+     with them, or the picker offers a device that is no longer there. */
+  device_list_receive(&list, 1, 0, "Kitchen Speakers");
+
+  TEST_EQ(list.count, 1);
+  TEST_STR_EQ(device_list_name(&list, 0), "Kitchen Speakers");
+  TEST_TRUE(device_list_name(&list, 1) == NULL);
+  TEST_TRUE(device_list_name(&list, 2) == NULL);
+  TEST_EQ(device_list_next_missing(&list), DEVICE_LIST_NONE);
+}
+
+static void test_device_list_shrinking_pulls_the_selection_back(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  device_list_receive(&list, 4, 0, "A");
+  device_list_move_selection(&list, 3);
+  TEST_EQ(list.selected, 3);
+
+  /* The selected row no longer exists; the cursor must land on a real one. */
+  device_list_receive(&list, 2, 0, "A");
+  TEST_EQ(list.selected, 1);
+
+  device_list_receive(&list, 0, 0, NULL);
+  TEST_EQ(list.selected, 0);
+}
+
+static void test_device_list_rejects_an_out_of_range_entry(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  /* Count applies, the entry does not: index 5 is past a list of 2. */
+  TEST_FALSE(device_list_receive(&list, 2, 5, "Ghost"));
+  TEST_EQ(list.count, 2);
+  TEST_TRUE(device_list_name(&list, 0) == NULL);
+}
+
+static void test_device_list_caps_the_count(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  /* §13.3 rule 1 — the phone should cap this, but the watch indexes a fixed
+     array with it, so it clamps rather than trusts. */
+  device_list_receive(&list, 200, 0, "Kitchen Speakers");
+  TEST_EQ(list.count, DEVICE_LIST_MAX);
+}
+
+static void test_device_list_truncates_a_long_name(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  /* Four-byte code points: a naive cut lands mid-sequence. */
+  device_list_receive(&list, 1, 0, "\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA"
+                                   "\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA"
+                                   "\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA"
+                                   "\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA\xF0\x9F\x93\xBA");
+  const char *name = device_list_name(&list, 0);
+  TEST_TRUE(name != NULL);
+
+  size_t len = strlen(name);
+  TEST_TRUE(len < DEVICE_NAME_MAX_BYTES);
+  /* Whole code points only: every 4-byte lead byte kept all its continuations. */
+  TEST_EQ(len % 4, 0);
+}
+
+static void test_device_list_selection_saturates(void) {
+  DeviceList list;
+  device_list_init(&list);
+  device_list_receive(&list, 3, 0, "A");
+
+  TEST_EQ(device_list_move_selection(&list, 1), 1);
+  TEST_EQ(device_list_move_selection(&list, 1), 2);
+  /* No wrap at the bottom — holding DOWN must not loop back to the top. */
+  TEST_EQ(device_list_move_selection(&list, 1), 2);
+  TEST_EQ(device_list_move_selection(&list, 99), 2);
+
+  TEST_EQ(device_list_move_selection(&list, -1), 1);
+  TEST_EQ(device_list_move_selection(&list, -1), 0);
+  TEST_EQ(device_list_move_selection(&list, -1), 0);
+  TEST_EQ(device_list_move_selection(&list, -99999), 0);
+}
+
+static void test_device_list_selection_on_an_empty_list(void) {
+  DeviceList list;
+  device_list_init(&list);
+
+  TEST_EQ(device_list_move_selection(&list, 1), 0);
+  TEST_EQ(device_list_move_selection(&list, -1), 0);
+  TEST_EQ(list.count, 0);
+}
+
+static void test_device_list_null_is_a_no_op(void) {
+  /* Every other entry point in this file tolerates NULL; these must too. */
+  device_list_init(NULL);
+  TEST_FALSE(device_list_receive(NULL, 1, 0, "x"));
+  TEST_EQ(device_list_next_missing(NULL), DEVICE_LIST_NONE);
+  TEST_TRUE(device_list_name(NULL, 0) == NULL);
+  TEST_EQ(device_list_move_selection(NULL, 1), 0);
+}
+
 int main(void) {
   printf("test_protocol\n");
 
@@ -1909,6 +2095,21 @@ int main(void) {
   TEST_RUN(test_art_unchanged_token_never_refetches);
   TEST_RUN(test_art_token_change_and_clear);
   TEST_RUN(test_art_every_state_renders_without_artwork);
+
+  TEST_RUN(test_device_list_starts_empty);
+  TEST_RUN(test_device_list_clamps_index);
+  TEST_RUN(test_device_list_records_an_entry);
+  TEST_RUN(test_device_list_finds_the_next_gap);
+  TEST_RUN(test_device_list_out_of_order_entries);
+  TEST_RUN(test_device_list_growing_count_reopens_the_walk);
+  TEST_RUN(test_device_list_shrinking_count_discards_stale_entries);
+  TEST_RUN(test_device_list_shrinking_pulls_the_selection_back);
+  TEST_RUN(test_device_list_rejects_an_out_of_range_entry);
+  TEST_RUN(test_device_list_caps_the_count);
+  TEST_RUN(test_device_list_truncates_a_long_name);
+  TEST_RUN(test_device_list_selection_saturates);
+  TEST_RUN(test_device_list_selection_on_an_empty_list);
+  TEST_RUN(test_device_list_null_is_a_no_op);
 
   return TEST_REPORT();
 }

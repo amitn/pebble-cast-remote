@@ -9,6 +9,7 @@ UP            volume +5        ┌──────────┐  BT   ┌─
 SELECT        play / pause     │  watch   │──────▶│  Android  │───────▶│ Chromecast │
 DOWN          volume -5        │   (C)    │◀──────│ companion │◀───────│            │
 long SELECT   mute             └──────────┘status └───────────┘        └────────────┘
+long BACK     pick a device
 ```
 
 **The phone is the source of truth.** The watch never talks to the Chromecast directly and
@@ -50,8 +51,8 @@ scripts/test-all               # every suite whose toolchain is present; skips t
 | Suite | Needs | Status |
 |---|---|---|
 | `watch-build` | Pebble SDK | **PASS** — all 7 platforms |
-| `watch-c-tests` | a C compiler | **PASS** — 59 tests, 689 checks |
-| `protocol-jvm` | JDK 17 | **PASS** — 193 tests |
+| `watch-c-tests` | a C compiler | **PASS** — 73 tests, 745 checks |
+| `protocol-jvm` | JDK 17 | **PASS** — 211 tests |
 | `emulator` | Pebble SDK | **PASS** — boots firmware, installs, drives buttons |
 | `android-apk` | JDK 17 + Android SDK | **x86_64 only** — see below |
 
@@ -60,7 +61,7 @@ Individually:
 ```bash
 cd watch && pebble build                  # -> build/watch.pbw, one binary per platform
 scripts/test-watch                        # C protocol tests
-cd android/protocol && ./gradlew test     # 193 JVM tests
+cd android/protocol && ./gradlew test     # 211 JVM tests
 scripts/emulator-smoke basalt             # boot firmware, install, press buttons
 cd android && ./gradlew :app:assembleDebug
 ```
@@ -88,8 +89,8 @@ are in [`docs/pebble-on-arm64.md`](docs/pebble-on-arm64.md).
 The watch app runs on real Pebble firmware in the emulator on all seven platforms, and
 responds to button input. **Nothing has run on real hardware, and no byte has crossed
 Bluetooth or reached a Chromecast.** The unit suites cover protocol encoding, decoding,
-clamping, UTF-8 truncation, deduplication, command routing and album-art encoding; the
-emulator covers boot, layout and input. None of them covers Bluetooth, Cast discovery,
+clamping, UTF-8 truncation, deduplication, command routing, album-art encoding and device-list
+bookkeeping; the emulator covers boot, layout and input. None of them covers Bluetooth, Cast discovery,
 session ownership or reconnection — see [`TESTING.md`](TESTING.md) §4 for the on-device plan
 and `android/app/README.md` for the third-party API assumptions still open.
 

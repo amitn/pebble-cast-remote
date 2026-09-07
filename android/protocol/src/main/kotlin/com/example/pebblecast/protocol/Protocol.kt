@@ -93,6 +93,23 @@ object Protocol {
     /** `uint8`, both directions. [ART_FORMAT_COLOR_8BIT] or [ART_FORMAT_BW_1BIT] (§12.2). */
     const val KEY_ART_FORMAT: Int = 27
 
+    // §13 device enumeration. All three travel phone → watch on an ordinary STATUS, so the
+    // §6.4 "every reply is a complete STATUS" invariant survives the addition.
+
+    /** `uint8`, phone → watch. Cast devices discovered right now, capped at [DEVICE_LIST_MAX]. */
+    const val KEY_DEVICE_COUNT: Int = 28
+
+    /** `uint8`, phone → watch. Which device [KEY_DEVICE_LIST_NAME] describes. */
+    const val KEY_DEVICE_INDEX: Int = 29
+
+    /**
+     * string, phone → watch. UTF-8, ≤ [DEVICE_NAME_MAX_BYTES] including the C NUL.
+     *
+     * Deliberately **not** [KEY_DEVICE_NAME]: in one message 17 is "the device this session is
+     * on" and 30 is "the name of the device at [KEY_DEVICE_INDEX]" (§13.2).
+     */
+    const val KEY_DEVICE_LIST_NAME: Int = 30
+
     // ---- §2 Message types --------------------------------------------------------------
 
     /** watch → phone. */
@@ -136,6 +153,22 @@ object Protocol {
      */
     const val CMD_GET_ART: Int = 6
 
+    /**
+     * Asks for one entry of the device list, index in `ARGUMENT` (§13.1).
+     *
+     * Idempotent, like [CMD_GET_STATUS] and [CMD_GET_ART]: exempt from duplicate suppression,
+     * because it changes nothing and a retry has to be answered rather than swallowed (§13.3).
+     */
+    const val CMD_LIST_DEVICES: Int = 7
+
+    /**
+     * Starts a session on the device at the index in `ARGUMENT` (§13.3).
+     *
+     * State-changing, so it *does* participate in duplicate suppression: a retried select must
+     * not tear the session down and rebuild it a second time.
+     */
+    const val CMD_SELECT_DEVICE: Int = 8
+
     // ---- §5 Error codes ----------------------------------------------------------------
 
     /** No error. Never sent as an error, but present in every STATUS as key 20. */
@@ -177,6 +210,12 @@ object Protocol {
 
     /** `char device_name[32]` on the watch. */
     const val DEVICE_NAME_MAX_BYTES: Int = 32
+
+    /**
+     * Most devices the watch will list (§13.3). The watch holds the list in a fixed-size array
+     * with no allocator, so this is a hard cap on both sides rather than a display hint.
+     */
+    const val DEVICE_LIST_MAX: Int = 24
 
     /** `char error_text[48]` on the watch. */
     const val ERROR_TEXT_MAX_BYTES: Int = 48

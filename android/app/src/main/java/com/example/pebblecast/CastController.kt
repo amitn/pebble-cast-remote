@@ -1,12 +1,17 @@
 package com.example.pebblecast
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.MainThread
+import androidx.mediarouter.media.MediaRouteSelector
+import androidx.mediarouter.media.MediaRouter
 import com.example.pebblecast.protocol.CastCommands
 import com.example.pebblecast.protocol.CastSnapshot
 import com.example.pebblecast.protocol.Clamp
 import com.example.pebblecast.protocol.PlaybackState
 import com.example.pebblecast.protocol.PlayerStateMapper
+import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -226,6 +231,111 @@ class CastController(private val context: Context) : CastCommands {
      * Never throws: it is read from inside [snapshot], which protocol.md §6.4 requires to be
      * producible in every state.
      */
+    // ---- protocol.md §13 device enumeration -------------------------------------------
+
+    private val mediaRouter: MediaRouter by lazy { MediaRouter.getInstance(context) }
+
+    /** Cast routes only — the same category the Cast button's dialog uses. */
+    private val routeSelector: MediaRouteSelector by lazy {
+        MediaRouteSelector.Builder()
+            .addControlCategory(
+                CastMediaControlIntent.categoryForCast(
+                    CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID
+                )
+            )
+            .build()
+    }
+
+    /**
+     * An empty callback whose only job is to exist.
+     *
+     * `MediaRouter` scans actively only while some callback is registered with
+     * `CALLBACK_FLAG_REQUEST_DISCOVERY`; the route list is read from [MediaRouter.getRoutes],
+     * not from these methods. Registering is the scan.
+     */
+    private val discoveryCallback = object : MediaRouter.Callback() {}
+
+    private var discovering = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val stopDiscoveryRunnable = Runnable { stopDiscovery() }
+
+    /**
+     * §13.3 rule 5 — discovery is not free, so it runs only while the watch is asking.
+     *
+     * The watch re-asks about every two seconds while its picker is open, so an idle window a
+     * few times that long keeps the scan alive across a walk and shuts it down shortly after
+     * the picker closes. Nothing else has to notice the picker closing: the requests simply
+     * stop arriving.
+     */
+    private fun startDiscovery() {
+        if (!discovering) {
+            mediaRouter.addCallback(
+                routeSelector,
+                discoveryCallback,
+                MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY,
+            )
+            discovering = true
+        }
+        mainHandler.removeCallbacks(stopDiscoveryRunnable)
+        mainHandler.postDelayed(stopDiscoveryRunnable, DISCOVERY_IDLE_MS)
+    }
+
+    @MainThread
+    private fun stopDiscovery() {
+        mainHandler.removeCallbacks(stopDiscoveryRunnable)
+        if (discovering) {
+            mediaRouter.removeCallback(discoveryCallback)
+            discovering = false
+        }
+    }
+
+    /**
+     * The discovered Cast routes, in a **stable** order.
+     *
+     * Stability is not cosmetic here. The watch walks this list one index per message (§13.1)
+     * and then selects by index, so an order that shifted between two calls would let the user
+     * pick a device they never saw. `MediaRouter.getRoutes()` makes no ordering promise, so it
+     * is sorted by name with the route id as a tiebreaker — the id is unique, which makes the
+     * comparison total and the result reproducible even for two speakers with the same name.
+     *
+     * `isDefaultOrBluetooth` drops the phone's own speaker and any paired headset: they match
+     * no Cast category in practice, but they are what `getRoutes()` returns when nothing else
+     * is around, and offering "Phone" as a Cast target would be a bug users would report.
+     */
+    private fun discoveredRoutes(): List<MediaRouter.RouteInfo> =
+        mediaRouter.routes
+            .filter { it.isEnabled && !it.isDefaultOrBluetooth && it.matchesSelector(routeSelector) }
+            .sortedWith(compareBy({ it.name }, { it.id }))
+
+    @MainThread
+    override fun devices(): List<String> {
+        startDiscovery()
+        return discoveredRoutes().map { it.name }
+    }
+
+    /**
+     * §13.3 — start a session on the device at [index].
+     *
+     * The router already checked the index against a count it got from [devices], but the list
+     * is live and can shrink in between, so it is re-resolved here rather than trusted. A miss
+     * is a failure, never a neighbouring device: silently casting to the wrong speaker is far
+     * worse than an error the watch can show.
+     *
+     * Selecting the route is all this does. The `SessionManager` notices and starts the
+     * session, `CastSessionObserver` publishes the STATUS that confirms it, and the watch
+     * renders the new device name only then (§6.3). Nothing carries over from the old session
+     * (§13.3 rule 6).
+     */
+    @MainThread
+    override fun selectDevice(index: Int): Result<Unit> = runCatching {
+        val routes = discoveredRoutes()
+        val route = routes.getOrNull(index)
+            ?: throw IllegalStateException("Device is no longer available")
+        mediaRouter.selectRoute(route)
+    }
+
     @MainThread
     fun artToken(): Long = runCatching { tokenFor(artworkUrl()) }.getOrDefault(0L)
 
@@ -324,6 +434,9 @@ class CastController(private val context: Context) : CastCommands {
     }
 
     private companion object {
+        /** How long discovery stays on after the last request from the watch (§13.3 rule 5). */
+        private const val DISCOVERY_IDLE_MS = 8_000L
+
         /** Standard 32-bit FNV-1a parameters. */
         const val FNV_OFFSET_BASIS = 2_166_136_261L
         const val FNV_PRIME = 16_777_619L

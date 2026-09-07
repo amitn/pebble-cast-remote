@@ -48,8 +48,11 @@ receiver must tolerate its absence.
 | 25 | `ART_WIDTH` | phone → watch | `uint8` | Pixels |
 | 26 | `ART_HEIGHT` | phone → watch | `uint8` | Pixels |
 | 27 | `ART_FORMAT` | both | `uint8` | `1` = 8-bit colour, `2` = 1-bit. See §12.2 |
+| 28 | `DEVICE_COUNT` | phone → watch | `uint8` | Cast devices discovered right now. See §13 |
+| 29 | `DEVICE_INDEX` | phone → watch | `uint8` | Which device `DEVICE_LIST_NAME` describes |
+| 30 | `DEVICE_LIST_NAME` | phone → watch | string | UTF-8, ≤ 32 bytes incl. NUL. **Not** `DEVICE_NAME` — see §13 |
 
-Keys 5–9, 19, and 28+ are reserved. A receiver **ignores** unknown keys.
+Keys 5–9, 19, and 31+ are reserved. A receiver **ignores** unknown keys.
 
 ## 2. Message types
 
@@ -74,6 +77,8 @@ screen with no way back.
 | 4 | `CMD_TOGGLE_MUTE` | — | |
 | 5 | `CMD_SEEK_DELTA` | signed seconds | Sender emits ±30; receiver clamps to `[-300, +300]` |
 | 6 | `CMD_GET_ART` | max edge in pixels | Requests artwork for `ART_TOKEN`. See §12 |
+| 7 | `CMD_LIST_DEVICES` | device index | Asks for one entry of the device list. Idempotent. See §13 |
+| 8 | `CMD_SELECT_DEVICE` | device index | Starts a session on that device. See §13 |
 
 Unknown command codes → `ERROR_UNSUPPORTED`. Never crash, never guess.
 
@@ -318,6 +323,12 @@ From `README_ARCH.md` §15, assigned to the side that can actually assert it:
 | Seek clamps into `[0, duration]`, does not error | | ✓ |
 | Seek on live media (`duration <= 0`) fails cleanly | | ✓ |
 | Seek participates in duplicate suppression | | ✓ |
+| Device index clamped into `[0, DEVICE_LIST_MAX)` | ✓ | ✓ |
+| `CMD_LIST_DEVICES` out of range → `ERROR_COMMAND_FAILED` | | ✓ |
+| `CMD_LIST_DEVICES` exempt from dedup | | ✓ |
+| `CMD_SELECT_DEVICE` participates in duplicate suppression | | ✓ |
+| Device list records an entry and finds the next gap | ✓ | |
+| A shrinking device count discards stale entries | ✓ | |
 | Position extrapolates only while playing | ✓ | |
 | Extrapolated position saturates at duration | ✓ | |
 | Time formatting, incl. hours and unknown | ✓ | |
@@ -342,6 +353,14 @@ interface CastCommands {
     /** Relative seek in seconds. Fails on live/unknown-duration media (§3). */
     fun seek(deltaSeconds: Int): Result<Unit>
     fun snapshot(): CastSnapshot
+    /**
+     * Cast devices discovered right now, in a stable order (§13). May be empty while
+     * discovery warms up, and may grow between two calls — the watch is told the count
+     * with every entry so it can notice.
+     */
+    fun devices(): List<String>
+    /** Starts a session on `devices()[index]`. Out of range fails (§13). */
+    fun selectDevice(index: Int): Result<Unit>
 }
 
 /** Pure. Decides what a watch message means and what to send back. */
@@ -467,3 +486,68 @@ the code exists for the phone to say "I cannot encode this within your budget".
 | Retry limit is honoured per token | ✓ | |
 | Token unchanged → no refetch | ✓ | |
 | Every §5.3 state renders with no artwork | ✓ | |
+
+---
+## 13. Device enumeration and selection
+
+Until this section the watch could only ever control the session the phone had already
+picked: `DEVICE_NAME` (key 17) is status, not a request. §13 adds the missing half —
+listing the discovered Cast devices and choosing one — without a version bump, because §1
+reserves keys 28+ and §5 defines `ERROR_UNSUPPORTED` as "a known command **not implemented
+yet**". A watch that speaks §13 to a phone that does not gets one clean error per attempt
+and a working remote for everything else; a version bump would instead have made *every*
+command fail (§6.7), which is the wrong trade for an additive feature.
+
+### 13.1 One entry per message, and why
+
+`CMD_LIST_DEVICES` carries a device index in `ARGUMENT` and is answered with **one** entry:
+`DEVICE_COUNT`, `DEVICE_INDEX` and `DEVICE_LIST_NAME`. The watch walks `0 .. DEVICE_COUNT-1`
+one request at a time.
+
+Sending the whole list in one message would be fewer round trips and the wrong choice: the
+phone cannot discover the watch's inbox budget (§12.3 — PebbleKit exposes no size, and the
+protocol has no key for the watch to report one), so it must assume the 512-byte floor. A
+list of a dozen 32-byte names does not fit under that floor with certainty, and overrunning
+an inbox is not graceful degradation — the watch's inbox-dropped handler fires and the whole
+message is lost. One entry per message is ~50 bytes and always fits.
+
+### 13.2 The reply is a `STATUS`, not a new message type
+
+The reply to `CMD_LIST_DEVICES` is an ordinary `STATUS` (§2) carrying three extra keys. §6.4
+says every reply is a complete `STATUS`, and that invariant is worth more than a tidier
+message type: the picker screen keeps receiving playback updates while it is open, and a
+receiver that ignores keys 28–30 still sees a valid status.
+
+This is the reason `DEVICE_LIST_NAME` (30) exists instead of reusing `DEVICE_NAME` (17). In
+one and the same message, 17 means "the device this session is on" and 30 means "the name of
+the device at `DEVICE_INDEX`". Collapsing them would make a status about the *current* device
+unreadable whenever the picker was open.
+
+### 13.3 Rules
+
+1. `DEVICE_COUNT` is capped at `DEVICE_LIST_MAX` (24). A phone that discovers more reports
+   the first 24 in its stable order; the watch has a fixed-size list and no allocator.
+2. `CMD_LIST_DEVICES` is **idempotent and exempt from duplicate suppression**, like
+   `CMD_GET_STATUS` and `CMD_GET_ART` (§6.2): it changes nothing, and a retry must be
+   answered rather than swallowed.
+3. `CMD_SELECT_DEVICE` **does** change state and participates in duplicate suppression. A
+   retried select must not tear down and rebuild the session a second time.
+4. An index outside `[0, DEVICE_COUNT)` is `ERROR_COMMAND_FAILED`, not `ERROR_MALFORMED`:
+   the message was well formed, and the list legitimately shrinks when a device drops off the
+   network between the watch reading a count and acting on it.
+5. Discovery is not free. The phone runs an active Cast scan only while the watch is asking,
+   and stops it again when the picker goes quiet, so an open picker costs battery and a
+   closed one does not.
+6. **Selecting a device does not move what is playing.** The old session ends and a new,
+   empty one starts on the chosen device; the watch then shows that device with no media
+   until something is loaded. Carrying the current media across is a `loadMedia` at the saved
+   position, deliberately not done here.
+7. `DEVICE_COUNT` may change between two entries — discovery is live. The watch treats a
+   shrinking count as authoritative and discards entries past the new end, rather than
+   rendering a name for a device that is gone.
+8. **A device-list reply never paints an error on the remote screen.** Walking off the end of
+   a list that shrank is how a walk normally ends, and the watch answers a *new* error code
+   with a double vibrate (§6). A reply carrying `DEVICE_COUNT` is therefore consumed by the
+   picker and does not become the session's error state — §12.3 already says the same thing
+   about a failed art transfer, for the same reason: background bookkeeping must not report a
+   failure over a session that is working perfectly well.

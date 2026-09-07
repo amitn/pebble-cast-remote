@@ -453,6 +453,21 @@ receiver behaviour (README_ARCH.md §12). In rough order:
     an error.
 24. Seeking a live stream (`duration == 0`) shows "Live media cannot be seeked" and does not move.
 
+**Device enumeration (protocol.md §13)**
+
+27. `devices()` returns the same set the Cast button's dialog shows, and nothing else — in
+    particular no default/Bluetooth route leaking through the filter.
+28. The order is stable across calls while the set is unchanged. The watch selects by index
+    across several messages, so a reordering between two calls picks the wrong device.
+29. `selectDevice` starts a session on the chosen receiver, and `CastSessionObserver` publishes
+    a STATUS naming it.
+30. Discovery actually stops: after the watch's picker closes, confirm no active scan remains
+    (§13.3 rule 5). `MediaRouter` scanning is the battery cost this whole design is arranged
+    around, and `DISCOVERY_IDLE_MS` is the only thing switching it off.
+31. Selecting a device while a session is already running ends the old one cleanly, and a
+    callback from that old session does not overwrite the new status (this is item 16 again,
+    now reachable from the watch rather than only from the phone).
+
 **Background pushes**
 
 25. With the watch app open, background the phone app, then change playback from another remote or

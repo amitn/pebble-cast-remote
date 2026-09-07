@@ -18,6 +18,9 @@ internal class FakeCastCommands(
     var volumeResult: Result<Unit> = Result.success(Unit),
     var muteResult: Result<Unit> = Result.success(Unit),
     var seekResult: Result<Unit> = Result.success(Unit),
+    var selectDeviceResult: Result<Unit> = Result.success(Unit),
+    /** What [devices] reports. Mutable so a test can shrink the list mid-conversation (§13.3). */
+    var discoveredDevices: List<String> = emptyList(),
 ) : CastCommands {
 
     var playPauseCalls: Int = 0
@@ -35,6 +38,12 @@ internal class FakeCastCommands(
     var snapshotCalls: Int = 0
         private set
 
+    var selectDeviceCalls: Int = 0
+        private set
+
+    var devicesCalls: Int = 0
+        private set
+
     /** Every delta the router passed to [changeVolume], in order, after its own clamping. */
     val volumeDeltas: MutableList<Int> = mutableListOf()
 
@@ -47,9 +56,15 @@ internal class FakeCastCommands(
     /** When set, [snapshot] throws this — the app's `snapshot()` reaches into the Cast SDK. */
     var throwOnSnapshot: Throwable? = null
 
+    /** When set, [devices] throws this — enumerating routes touches the Cast SDK too (§13). */
+    var throwOnDevices: Throwable? = null
+
+    /** Every index the router passed to [selectDevice], in order. */
+    val selectedIndices: MutableList<Int> = mutableListOf()
+
     /** Every state-changing call, however it ended. */
     val totalCommandCalls: Int
-        get() = playPauseCalls + volumeCalls + muteCalls + seekCalls
+        get() = playPauseCalls + volumeCalls + muteCalls + seekCalls + selectDeviceCalls
 
     override fun togglePlayPause(): Result<Unit> {
         playPauseCalls++
@@ -104,5 +119,29 @@ internal class FakeCastCommands(
         snapshotCalls++
         throwOnSnapshot?.let { throw it }
         return currentSnapshot
+    }
+
+    override fun devices(): List<String> {
+        devicesCalls++
+        throwOnDevices?.let { throw it }
+        return discoveredDevices
+    }
+
+    override fun selectDevice(index: Int): Result<Unit> {
+        selectDeviceCalls++
+        selectedIndices += index
+        throwOnCommand?.let { throw it }
+        if (selectDeviceResult.isSuccess) {
+            // §13.3 rule 6: the new session is empty. Nothing carries over but the device name.
+            currentSnapshot = currentSnapshot.copy(
+                connected = true,
+                deviceName = discoveredDevices.getOrElse(index) { "" },
+                playbackState = PlaybackState.UNKNOWN,
+                title = "",
+                positionSeconds = 0L,
+                durationSeconds = 0L,
+            )
+        }
+        return selectDeviceResult
     }
 }
