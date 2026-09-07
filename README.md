@@ -15,9 +15,17 @@ long BACK     pick a device
 **The phone is the source of truth.** The watch never talks to the Chromecast directly and
 never assumes a button press worked — it renders only what a status message confirmed.
 
-The Cast SDK is not a universal remote for sessions owned by Netflix or YouTube. This
-controls a session the companion itself owns, using the Default Media Receiver. See
-[`README_ARCH.md`](README_ARCH.md) for why, and for the full design.
+Picking a device from the watch **joins whatever is already playing on it** rather than
+taking it over: the companion connects and joins the running receiver application, launching
+nothing and stopping nothing. Volume works on any Cast device, because volume is a
+receiver-level operation; play/pause works on any receiver that speaks the standard Cast
+media namespace, and a receiver with a proprietary protocol (Spotify Connect, YouTube's
+lounge protocol) shows as connected-but-not-controllable rather than as an error.
+
+That needs the older base Cast API — `Cast.CastApi.joinApplication()` — because the Cast
+Application Framework can only drive a session the app owns. See
+[`README_ARCH.md`](README_ARCH.md) for the full design and
+[`protocol/protocol.md`](protocol/protocol.md) §13 for the contract.
 
 ## Layout
 

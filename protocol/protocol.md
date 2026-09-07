@@ -538,10 +538,21 @@ unreadable whenever the picker was open.
 5. Discovery is not free. The phone runs an active Cast scan only while the watch is asking,
    and stops it again when the picker goes quiet, so an open picker costs battery and a
    closed one does not.
-6. **Selecting a device does not move what is playing.** The old session ends and a new,
-   empty one starts on the chosen device; the watch then shows that device with no media
-   until something is loaded. Carrying the current media across is a `loadMedia` at the saved
-   position, deliberately not done here.
+6. **Selecting a device takes nothing over.** The phone connects to the chosen device and
+   *joins the application already running on it*, launching nothing and stopping nothing. If
+   music is playing when the watch picks that device, it keeps playing, and the watch then
+   controls it. This is the whole point of §13: the watch is a remote, not a sender.
+
+   The Cast Application Framework cannot express this — `SessionManager` only drives a session
+   the app owns, and selecting a route through it ends whatever was running. The phone
+   therefore uses the older base API, whose `joinApplication` with **no application id** joins
+   the running receiver application whatever it is. See `android/app/README.md`.
+
+6b. **Some receivers can be seen but not controlled.** Media control travels over the standard
+   Cast media namespace, and a receiver using a proprietary protocol will accept the join and
+   refuse the namespace. That is reported as a connected device with `PLAYBACK_IDLE` and no
+   title — not as an error — and **volume still works**, because volume is a receiver-level
+   operation that never goes through the running application.
 7. `DEVICE_COUNT` may change between two entries — discovery is live. The watch treats a
    shrinking count as authoritative and discards entries past the new end, rather than
    rendering a name for a device that is gone.

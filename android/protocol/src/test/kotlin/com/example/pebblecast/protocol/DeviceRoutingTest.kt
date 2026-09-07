@@ -149,15 +149,18 @@ class DeviceRoutingTest {
     }
 
     @Test
-    fun `the confirmed status names the newly selected device`() {
+    fun `selecting a device does not stop what is playing`() {
+        cast.currentSnapshot = sampleSnapshot(title = "Big Buck Bunny", durationSeconds = 596L)
         cast.discoveredDevices = listOf("Kitchen Speakers", "Living Room TV")
 
         val reply = selectDevice(1)
 
-        // §13.3 rule 6 - the new session is empty, and the watch renders only what is confirmed.
+        // §13.3 rule 6 - selecting joins the application already running on the device. The
+        // watch points somewhere new; the media is untouched. A reply that blanked the title
+        // would mean the phone had taken the device over, which is the bug this asserts against.
         assertEquals("Living Room TV", reply[Protocol.KEY_DEVICE_NAME])
-        assertEquals("", reply[Protocol.KEY_TITLE])
-        assertEquals(0L, reply[Protocol.KEY_DURATION_SECONDS])
+        assertEquals("Big Buck Bunny", reply[Protocol.KEY_TITLE])
+        assertEquals(596L, reply[Protocol.KEY_DURATION_SECONDS])
     }
 
     // ---- §13.3 rule 4 and 7, a list that shrinks -----------------------------------------

@@ -33,6 +33,8 @@ Nothing has run on a device or an emulator. Every runtime claim in this file is 
 | File | Job |
 |---|---|
 | `CastOptionsProvider.kt` | Cast config: Default Media Receiver, reconnection on. Found by name from the manifest. |
+| `DeviceLink.kt` | Connects to one Cast device and **joins the application already running on it** (§13), launching nothing. Owns the `GoogleApiClient` + `RemoteMediaPlayer`. One per process. |
+| `CastApiBridge.java` | Nine static one-liners. `Cast.CastApi` is both a nested interface and a static field of the same name, and Kotlin resolves the *type*, so the field is unreachable from Kotlin. |
 | `CastController.kt` | The **only** class that touches the Cast control surface. Implements `CastCommands` (protocol.md §11), adds `loadMedia` (§10), and derives `ART_TOKEN` from the artwork URL (§12.1). |
 | `PebbleListenerService.kt` | The exported bound service. UUID check, dictionary → `Map<Int, Any?>`, `CommandRouter.handleMessage`, send the reply, then start any art transfer it asked for. Glue only. Also hosts `WatchLink`. |
 | `StatusPublisher.kt` | `Map<Int, Any>` → PebbleKit dictionary items → the wire. Owns the key→wire-type table from protocol.md §1, and measures a message's encoded size so `ArtTransfer` can size a chunk. |

@@ -66,6 +66,17 @@ class CastSessionObserver(
     private var pumpJob: Job? = null
     private var positionJob: Job? = null
 
+    /**
+     * Status changes on a device joined through [DeviceLink] (protocol.md §13).
+     *
+     * A joined device produces no `SessionManager` events at all — this app owns no session on
+     * it — so without this the watch would render whatever it saw at connect time and then go
+     * silent while the volume moved and tracks changed under it. Routed into the same
+     * [requestPublish] as everything else, so the coalescing and rate limiting of §9 apply
+     * equally and a chatty receiver cannot flood the Bluetooth link.
+     */
+    private val deviceLinkListener: () -> Unit = { requestPublish() }
+
     // ---------------------------------------------------------------- lifecycle
 
     fun start() {
@@ -75,6 +86,8 @@ class CastSessionObserver(
         )
         // Rejoin case: a session may already exist from before this Activity started.
         attachMediaCallback(castContext.sessionManager.currentCastSession?.remoteMediaClient)
+
+        DeviceLink.addListener(deviceLinkListener)
 
         pumpJob = scope.launch { pump() }
         positionJob = scope.launch { positionTicker() }
@@ -87,6 +100,7 @@ class CastSessionObserver(
             sessionListener,
             CastSession::class.java
         )
+        DeviceLink.removeListener(deviceLinkListener)
         detachMediaCallback()
         positionJob?.cancel(); positionJob = null
         pumpJob?.cancel(); pumpJob = null

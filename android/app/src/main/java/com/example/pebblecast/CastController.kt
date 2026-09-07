@@ -12,6 +12,7 @@ import com.example.pebblecast.protocol.CastSnapshot
 import com.example.pebblecast.protocol.Clamp
 import com.example.pebblecast.protocol.PlaybackState
 import com.example.pebblecast.protocol.PlayerStateMapper
+import com.google.android.gms.cast.CastDevice
 import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
@@ -72,6 +73,16 @@ class CastController(private val context: Context) : CastCommands {
 
     @MainThread
     override fun togglePlayPause(): Result<Unit> = runCatching {
+        // A device joined through DeviceLink is driven through the media namespace of
+        // whatever application is already running on it, not through a session this app owns
+        // (protocol.md §13). Checked first: when both exist, the joined device is the one the
+        // user picked on the watch.
+        if (joinedDevice) {
+            val playing = PlayerStateMapper.fromCastPlayerState(DeviceLink.playerState) ==
+                PlaybackState.PLAYING
+            (if (playing) DeviceLink.pause() else DeviceLink.play()).getOrThrow()
+            return@runCatching
+        }
         val media = client ?: error("No controllable Cast media session")
         // `RemoteMediaClient.getPlayerState()` (checked with javap against
         // play-services-cast-framework 21.2.0) returns PLAYER_STATE_IDLE when there is no
@@ -91,6 +102,14 @@ class CastController(private val context: Context) : CastCommands {
 
     @MainThread
     override fun changeVolume(deltaPercent: Int): Result<Unit> = runCatching {
+        // Device volume: a receiver-level operation that does not go through the running
+        // application, so it works even on a receiver whose media protocol this app cannot
+        // read, and it never disturbs what is playing.
+        if (joinedDevice) {
+            DeviceLink.setVolume((DeviceLink.volume + deltaPercent / 100.0).coerceIn(0.0, 1.0))
+                .getOrThrow()
+            return@runCatching
+        }
         val active = session ?: error("No Cast session")
         // The router already clamped the delta to +/-20 (protocol.md §3); this clamps the
         // resulting absolute level, which is a separate requirement (README_ARCH.md §9).
@@ -105,6 +124,10 @@ class CastController(private val context: Context) : CastCommands {
 
     @MainThread
     override fun toggleMute(): Result<Unit> = runCatching {
+        if (joinedDevice) {
+            DeviceLink.setMute(!DeviceLink.isMute).getOrThrow()
+            return@runCatching
+        }
         val active = session ?: error("No Cast session")
         // `isMute(): boolean throws IllegalStateException` / `setMute(boolean) throws
         // IOException, IllegalStateException` — again both inside the runCatching.
@@ -126,6 +149,18 @@ class CastController(private val context: Context) : CastCommands {
      */
     @MainThread
     override fun seek(deltaSeconds: Int): Result<Unit> = runCatching {
+        if (joinedDevice) {
+            // Same policy as an owned session (§3): saturate into [0, duration] and refuse
+            // live or unknown-length media rather than guessing. Clamp.seekTargetMs is the
+            // pure-JVM implementation both paths share, so the two cannot drift.
+            val targetMs = Clamp.seekTargetMs(
+                DeviceLink.positionMs,
+                DeviceLink.durationMs,
+                deltaSeconds,
+            ) ?: error("Live media cannot be seeked")
+            DeviceLink.seekTo(targetMs).getOrThrow()
+            return@runCatching
+        }
         val media = client ?: error("No controllable Cast media session")
 
         // Same source as snapshot()'s durationSeconds on purpose: the watch clamps its UI against
@@ -170,6 +205,11 @@ class CastController(private val context: Context) : CastCommands {
      */
     @MainThread
     override fun snapshot(): CastSnapshot {
+        // A device joined through DeviceLink outranks any session this app owns: it is what the
+        // user picked on the watch, and it is the thing the buttons are driving.
+        if (DeviceLink.isConnected) {
+            return joinedSnapshot()
+        }
         val active = session
         val media = active?.remoteMediaClient
         val info = media?.mediaInfo
@@ -215,6 +255,38 @@ class CastController(private val context: Context) : CastCommands {
             artToken = artToken()
         )
     }
+
+    /**
+     * The snapshot for a device joined rather than owned (protocol.md §13).
+     *
+     * `playbackState` is IDLE rather than UNKNOWN when there is no media channel: UNKNOWN means
+     * "a Cast state this revision does not model" (§4), whereas a receiver running a
+     * proprietary protocol is a state we understand perfectly well — we simply cannot read its
+     * media. The volume is still live, because volume is a device operation.
+     */
+    @MainThread
+    private fun joinedSnapshot(): CastSnapshot {
+        val info = DeviceLink.mediaInfo
+        return CastSnapshot(
+            connected = true,
+            deviceName = DeviceLink.deviceName,
+            playbackState = if (DeviceLink.hasMediaChannel) {
+                PlayerStateMapper.fromCastPlayerState(DeviceLink.playerState)
+            } else {
+                PlaybackState.IDLE
+            },
+            volumePercent = (DeviceLink.volume * 100).roundToInt().coerceIn(0, 100),
+            muted = DeviceLink.isMute,
+            title = info?.metadata?.getString(MediaMetadata.KEY_TITLE).orEmpty(),
+            positionSeconds = (DeviceLink.positionMs / 1000L).coerceAtLeast(0L),
+            durationSeconds = (DeviceLink.durationMs / 1000L).coerceAtLeast(0L),
+            artToken = artToken(),
+        )
+    }
+
+    /** True while the watch is driving a device joined through [DeviceLink] rather than a session. */
+    private val joinedDevice: Boolean
+        @MainThread get() = DeviceLink.isConnected
 
     // ---------------------------------------------------------------- album art (§12)
 
@@ -389,7 +461,14 @@ class CastController(private val context: Context) : CastCommands {
         val routes = discoveredRoutes()
         val route = routes.getOrNull(index)
             ?: throw IllegalStateException("Device is no longer available")
-        mediaRouter.selectRoute(route)
+        // NOT mediaRouter.selectRoute(). That ends whatever the device is playing and launches
+        // this app's receiver in its place — the watch would stop the music just by being used
+        // as a remote. DeviceLink connects to the device and joins the application already
+        // running on it, launching nothing (protocol.md §13.3 rule 6).
+        val castDevice = CastDevice.getFromBundle(route.extras)
+            ?: throw IllegalStateException("Device details unavailable")
+        DeviceLink.attachContext(context)
+        DeviceLink.connect(castDevice)
     }
 
     @MainThread
@@ -425,7 +504,12 @@ class CastController(private val context: Context) : CastCommands {
         // reorders them BETWEEN metadata updates for one track would churn the token. Needs a
         // real receiver; see app/README.md open item 12. WebImage.getWidth()/getHeight() exist
         // (javap) if picking by size ever turns out to be necessary — they are often 0.
-        val images = session?.remoteMediaClient?.mediaInfo?.metadata?.images ?: return null
+        val metadata = if (DeviceLink.isConnected) {
+            DeviceLink.mediaInfo?.metadata
+        } else {
+            session?.remoteMediaClient?.mediaInfo?.metadata
+        }
+        val images = metadata?.images ?: return null
         val uri = images.firstOrNull()?.url ?: return null
         if (!"https".equals(uri.scheme, ignoreCase = true)) return null
         return uri.toString().takeIf { it.isNotEmpty() }

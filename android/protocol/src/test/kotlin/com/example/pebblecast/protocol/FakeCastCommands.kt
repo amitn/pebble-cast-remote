@@ -132,14 +132,12 @@ internal class FakeCastCommands(
         selectedIndices += index
         throwOnCommand?.let { throw it }
         if (selectDeviceResult.isSuccess) {
-            // §13.3 rule 6: the new session is empty. Nothing carries over but the device name.
+            // §13.3 rule 6: selecting joins whatever the device is already running. Nothing is
+            // launched and nothing is stopped, so everything about the media survives — only
+            // the device the watch is pointed at changes.
             currentSnapshot = currentSnapshot.copy(
                 connected = true,
                 deviceName = discoveredDevices.getOrElse(index) { "" },
-                playbackState = PlaybackState.UNKNOWN,
-                title = "",
-                positionSeconds = 0L,
-                durationSeconds = 0L,
             )
         }
         return selectDeviceResult
