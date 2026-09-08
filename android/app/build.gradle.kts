@@ -61,8 +61,11 @@ android {
         // kind of thing that has to be tested on hardware first. Raise this only together
         // with that test.
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        // Keep in step with watch/package.json's `version`/`versionLabel`. They are two halves
+        // of one release and nothing enforces that they match: v0.4.0 shipped an APK that
+        // reported 0.3.0 because only the watch side was bumped.
+        versionCode = 4
+        versionName = "0.4.0"
     }
 
     buildTypes {
